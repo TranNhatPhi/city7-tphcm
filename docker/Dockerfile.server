@@ -1,0 +1,42 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage optimized Rust build for NaviCity Headless Urban Simulation Server (Layer 1 + Axum)
+# Only compiles headless crates (excludes Bevy desktop GUI from container build).
+
+FROM rust:1-bookworm AS builder
+WORKDIR /usr/src/navicity
+
+# Copy workspace manifests & headless crates
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY apps/navicity-server ./apps/navicity-server
+COPY apps/navicity-cli/Cargo.toml ./apps/navicity-cli/Cargo.toml
+COPY apps/navicity-game/Cargo.toml ./apps/navicity-game/Cargo.toml
+COPY apps/navicity-simulator/Cargo.toml ./apps/navicity-simulator/Cargo.toml
+
+# Provide lightweight stub entrypoints for non-server workspace members so Cargo resolves workspace cleanly
+RUN mkdir -p apps/navicity-cli/src apps/navicity-game/src apps/navicity-simulator/src \
+ && echo "fn main() {}" > apps/navicity-cli/src/main.rs \
+ && echo "fn main() {}" > apps/navicity-game/src/main.rs \
+ && echo "fn main() {}" > apps/navicity-simulator/src/main.rs
+
+RUN cargo build --release --bin navicity-server
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY --from=builder /usr/src/navicity/target/release/navicity-server /usr/local/bin/navicity-server
+
+# Ensure persistent save directory exists
+RUN mkdir -p /app/data/compiled/v2 /app/data/saves
+
+ENV NAVICITY_BIND=0.0.0.0:3030
+ENV RUST_LOG=info
+EXPOSE 3030
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=5 \
+  CMD curl -sf http://127.0.0.1:3030/health || exit 1
+
+CMD ["navicity-server"]

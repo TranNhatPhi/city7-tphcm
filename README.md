@@ -21,16 +21,19 @@ Biên dịch trực tiếp từ gói dữ liệu chính thức Geofabrik `vietna
 
 ## Khởi chạy & Đóng gói
 ```powershell
-# 1. Khởi chạy nhanh bằng 1 lệnh (Rust Release Server port 3030 + Next.js 3D Web port 3000)
+# 1. Chạy bằng Docker Compose (Khuyến nghị — tự dựng cả Rust Server + Web 3D)
+docker compose up --build -d
+
+# 2. Hoặc khởi chạy trực tiếp trên Windows bằng 1 lệnh
 .\Start-NaviCity.ps1
 
-# 2. Chạy kiểm thử tự động & xác minh tính tất định mô phỏng Headless (V2 8 Quận)
+# 3. Chạy kiểm thử tự động & xác minh tính tất định mô phỏng Headless (V2 8 Quận)
 .\target\release\navicity-simulator.exe
 
-# 3. Chạy Benchmark Criterion đo hiệu năng thực tế
+# 4. Chạy Benchmark Criterion đo hiệu năng thực tế
 cargo bench -p navicity-world
 
-# 4. Đóng gói bản phát hành Windows x64 Release -> dist\NaviCity-Windows-x64\
+# 5. Đóng gói bản phát hành Windows x64 Release -> dist\NaviCity-Windows-x64\
 .\tools\package-windows-release.ps1
 ```
 

@@ -79,7 +79,7 @@ import type {
   WeatherStateDto,
 } from "@/types/navicity";
 
-const API_BASE = process.env.NEXT_PUBLIC_NAVICITY_API ?? "http://127.0.0.1:3030";
+const API_BASE = process.env.NEXT_PUBLIC_NAVICITY_API ?? "http://localhost:3030";
 const WS_URL = API_BASE.replace(/^http/, "ws") + "/ws/telemetry";
 
 export default function DigitalTwinShell() {

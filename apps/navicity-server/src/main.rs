@@ -638,6 +638,17 @@ fn load_compiled_area(
     })
 }
 
+async fn api_health(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ok",
+            "area": state.primary_area,
+            "profile": state.plan.profile,
+        })),
+    )
+}
+
 async fn api_info(State(state): State<AppState>) -> Json<InfoResponse> {
     let mut keys: Vec<String> = state.areas.keys().cloned().collect();
     keys.sort();
@@ -1064,6 +1075,7 @@ async fn main() {
         .allow_headers(Any);
 
     let app = Router::new()
+        .route("/health", get(api_health))
         .route("/api/info", get(api_info))
         .route("/api/scene", get(api_scene_query))
         .route("/api/scene/v1a", get(api_scene_v1a))
@@ -1081,13 +1093,16 @@ async fn main() {
         .layer(cors)
         .with_state(state);
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 3030));
+    let bind_str = std::env::var("NAVICITY_BIND").unwrap_or_else(|_| "0.0.0.0:3030".to_string());
+    let addr: SocketAddr = bind_str
+        .parse()
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 3030)));
     println!(
         "NaviCity Rust Digital Twin Server listening on http://{} ({:?}, {} CPUs, areas={:?})",
         addr, plan.profile, plan.logical_cpus, available_areas
     );
     let listener = tokio::net::TcpListener::bind(addr)
         .await
-        .expect("bind 127.0.0.1:3030");
+        .expect("bind NAVICITY_BIND address");
     axum::serve(listener, app).await.expect("serve axum");
 }

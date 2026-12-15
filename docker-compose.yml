@@ -1,0 +1,41 @@
+# NaviCity — TP.HCM 3D Open-World & Digital Twin Docker Compose Stack
+# Run: docker compose up --build -d
+# Open: http://localhost:3000 (API & WebSocket: http://localhost:3030)
+
+services:
+  navicity-server:
+    container_name: navicity-server
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.server
+    ports:
+      - "3030:3030"
+    environment:
+      - NAVICITY_BIND=0.0.0.0:3030
+      - RUST_LOG=info
+    volumes:
+      # Mount compiled 8-district TP.HCM V2 OSM data read-only (zero image bloat)
+      - ./data/compiled/v2:/app/data/compiled/v2:ro
+      # Persist player Save/Load state on host disk
+      - ./data/saves:/app/data/saves
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:3030/health"]
+      interval: 10s
+      timeout: 3s
+      start_period: 25s
+      retries: 6
+    restart: unless-stopped
+
+  navicity-web:
+    container_name: navicity-web
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.web
+      args:
+        NEXT_PUBLIC_NAVICITY_API: http://localhost:3030
+    ports:
+      - "3000:3000"
+    depends_on:
+      navicity-server:
+        condition: service_healthy
+    restart: unless-stopped

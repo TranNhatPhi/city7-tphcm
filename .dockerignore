@@ -1,0 +1,14 @@
+# Keep Docker build context lean (exclude heavy build outputs & raw PBF)
+.git
+.gitignore
+target
+dist
+data/raw
+data/compiled/v1a
+data/compiled/v1b
+data/saves
+apps/navicity-web/node_modules
+apps/navicity-web/.next
+apps/navicity-web/out
+*.log
+*.pdb
