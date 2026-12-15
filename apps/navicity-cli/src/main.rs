@@ -130,6 +130,10 @@ fn main() -> Result<()> {
         }
         Commands::CompilePbf { input, out, area } => {
             let (bbox, label) = match area.as_str() {
+                "v2" => (
+                    GeoBBox::V2_GREATER_CENTRAL,
+                    "OpenStreetMap V2 (8 Quận Trung Tâm TP.HCM: Q.1–Q.3–Q.4–Q.5–Q.10–Phú Nhuận–Bình Thạnh–Thủ Thiêm ~93 km²)",
+                ),
                 "v1b" => (
                     GeoBBox::V1B_CENTRAL_CORE,
                     "OpenStreetMap V1b (Quận 1 + Quận 3 + Bình Thạnh ~28 km²)",

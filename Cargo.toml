@@ -10,6 +10,7 @@ members = [
     "apps/navicity-cli",
     "apps/navicity-game",
     "apps/navicity-server",
+    "apps/navicity-simulator",
 ]
 
 [workspace.package]
@@ -46,6 +47,7 @@ anyhow = "1.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4.5", features = ["derive"] }
 osmpbf = "0.3"
+criterion = "0.5"
 
 # Bevy recommended dev profile: fast incremental app rebuilds + 60 FPS dependencies
 [profile.dev]

@@ -131,11 +131,21 @@ export interface TrafficSignalDto {
   phase_group: number;
 }
 
+export interface WebChunkPayloadDto {
+  cx: number;
+  cz: number;
+  buildings: BuildingFootprintDto[];
+  alleys: RoadSegmentDto[];
+  trees: TreePointDto[];
+}
+
 export interface SaigonWebScene {
   area: string;
   source: string;
   is_real_osm: boolean;
+  streaming_enabled?: boolean;
   available_areas: string[];
+  available_chunks?: [number, number][];
   datum_lat: number;
   datum_lon: number;
   chunk_size_m: number;
@@ -297,4 +307,28 @@ export interface TrafficViolationEvent {
   fineVnd: number;
   title: string;
   legalRef: string;
+}
+
+export interface NearbyInteractable {
+  kind: "stall" | "npc";
+  id: number;
+  x: number;
+  z: number;
+  distM: number;
+  archetype?: number;
+  stallKind?: number;
+}
+
+export interface PlayerSaveStateDto {
+  character_id: string;
+  vehicle_id: string;
+  x: number;
+  z: number;
+  yaw: number;
+  money_vnd: number;
+  license_points: number;
+  total_fine_vnd: number;
+  completed_missions: string[];
+  inventory: Record<string, number>;
+  saved_at_iso: string;
 }

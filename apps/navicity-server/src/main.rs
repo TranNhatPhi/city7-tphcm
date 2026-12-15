@@ -26,8 +26,8 @@ use axum::{
     routing::{get, post},
 };
 use navicity_core::{
-    GeoCoord, SaigonBuildingArchetype, SimClock, ThreadPoolPlan, WorldPos,
-    coords::{SAIGON_DATUM_LAT_DEG, SAIGON_DATUM_LON_DEG},
+    GeoCoord, RoadClass, SaigonBuildingArchetype, SimClock, ThreadPoolPlan, WorldPos,
+    coords::{CHUNK_SIZE_M, SAIGON_DATUM_LAT_DEG, SAIGON_DATUM_LON_DEG},
 };
 use navicity_geo_pipeline::{
     CompilationReport, CompiledBuildingFootprint, CompiledCityExport, CompiledParkPolygon,
@@ -46,8 +46,18 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
 
+#[derive(Clone, Debug, Serialize)]
+struct WebChunkPayload {
+    cx: i32,
+    cz: i32,
+    buildings: Vec<CompiledBuildingFootprint>,
+    alleys: Vec<CompiledRoadPolyline>,
+    trees: Vec<CompiledTreePoint>,
+}
+
 struct LoadedArea {
     scene: Arc<SaigonWebScene>,
+    chunks: Arc<HashMap<(i32, i32), WebChunkPayload>>,
     traffic: RwLock<SaigonTrafficSim>,
     urban: RwLock<SaigonUrbanSim>,
 }
@@ -85,7 +95,9 @@ struct SaigonWebScene {
     area: String,
     source: String,
     is_real_osm: bool,
+    streaming_enabled: bool,
     available_areas: Vec<String>,
+    available_chunks: Vec<[i32; 2]>,
     datum_lat: f64,
     datum_lon: f64,
     chunk_size_m: f64,
@@ -126,7 +138,12 @@ struct SceneQuery {
 }
 
 fn default_area() -> String {
-    "v1b".to_string()
+    "v2".to_string()
+}
+
+#[derive(Deserialize)]
+struct ChunkBatchQuery {
+    keys: String,
 }
 
 #[derive(Deserialize)]
@@ -181,6 +198,23 @@ struct SetWeatherRequest {
 struct SetSignalCycleRequest {
     cycle_sec: f32,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PlayerSaveState {
+    character_id: String,
+    vehicle_id: String,
+    x: f64,
+    z: f64,
+    yaw: f64,
+    money_vnd: i64,
+    license_points: u8,
+    total_fine_vnd: i64,
+    completed_missions: Vec<String>,
+    inventory: HashMap<String, u32>,
+    saved_at_iso: String,
+}
+
+const SAVE_FILE_PATH: &str = "data/saves/saigon_profile.json";
 
 #[derive(Deserialize)]
 struct RoadClosureRequest {
@@ -380,6 +414,71 @@ fn build_hero_landmarks() -> Vec<LandmarkDto> {
             SaigonBuildingArchetype::OldApartmentBlock,
             "#cbd5e1",
         ),
+        (
+            "nha-rong",
+            "Bến Nhà Rồng",
+            "Quận 4",
+            "v2",
+            10.76830,
+            106.70680,
+            52.0,
+            32.0,
+            18.0,
+            SaigonBuildingArchetype::ColonialVilla,
+            "#e8c987",
+        ),
+        (
+            "thu-thiem-park",
+            "Công viên Bờ sông Thủ Thiêm",
+            "TP. Thủ Đức (Thủ Thiêm)",
+            "v2",
+            10.77450,
+            106.71650,
+            90.0,
+            60.0,
+            14.0,
+            SaigonBuildingArchetype::MarketAndCivic,
+            "#34d399",
+        ),
+        (
+            "cho-lon",
+            "Chợ Bình Tây (Chợ Lớn)",
+            "Quận 5 — Quận 6",
+            "v2",
+            10.74960,
+            106.65120,
+            92.0,
+            78.0,
+            20.0,
+            SaigonBuildingArchetype::MarketAndCivic,
+            "#f5c26b",
+        ),
+        (
+            "nga-6-cong-hoa",
+            "Ngã 6 Cộng Hòa",
+            "Quận 1 — Q.3 — Q.5 — Q.10",
+            "v2",
+            10.76400,
+            106.68240,
+            54.0,
+            54.0,
+            14.0,
+            SaigonBuildingArchetype::HeroLandmark,
+            "#f59e0b",
+        ),
+        (
+            "hoang-van-thu",
+            "Công viên Hoàng Văn Thụ",
+            "Phú Nhuận — Tân Bình",
+            "v2",
+            10.80040,
+            106.66650,
+            95.0,
+            75.0,
+            14.0,
+            SaigonBuildingArchetype::MarketAndCivic,
+            "#22c55e",
+        ),
     ];
 
     raw_landmarks
@@ -438,25 +537,94 @@ fn load_compiled_area(
 
     let landmarks: Vec<LandmarkDto> = all_landmarks
         .iter()
-        .filter(|lm| area_key == "v1b" || lm.area_scope == "v1a")
+        .filter(|lm| {
+            area_key == "v2"
+                || (area_key == "v1b" && lm.area_scope != "v2")
+                || lm.area_scope == "v1a"
+        })
         .cloned()
         .collect();
+
+    // Partition buildings (< 32m), local alleys (C2/C3/C4), and trees into 256m x 256m chunks
+    // while keeping major C0/C1 boulevards & HLOD skyline towers (>= 32m) permanently in base scene!
+    let mut chunk_map: HashMap<(i32, i32), WebChunkPayload> = HashMap::new();
+    let mut hlod_buildings = Vec::new();
+    let mut base_roads = Vec::new();
+
+    for b in export.buildings {
+        if b.height_m >= 32.0 {
+            hlod_buildings.push(b);
+        } else {
+            let cx = (b.centroid_xz[0] / CHUNK_SIZE_M).floor() as i32;
+            let cz = (b.centroid_xz[1] / CHUNK_SIZE_M).floor() as i32;
+            let entry = chunk_map.entry((cx, cz)).or_insert_with(|| WebChunkPayload {
+                cx,
+                cz,
+                buildings: Vec::new(),
+                alleys: Vec::new(),
+                trees: Vec::new(),
+            });
+            entry.buildings.push(b);
+        }
+    }
+
+    for r in export.roads {
+        if matches!(r.road_class, RoadClass::C0Arterial | RoadClass::C1UrbanStreet) {
+            base_roads.push(r);
+        } else if let Some(mid) = r.points_xz.get(r.points_xz.len() / 2) {
+            let cx = (mid[0] / CHUNK_SIZE_M).floor() as i32;
+            let cz = (mid[1] / CHUNK_SIZE_M).floor() as i32;
+            let entry = chunk_map.entry((cx, cz)).or_insert_with(|| WebChunkPayload {
+                cx,
+                cz,
+                buildings: Vec::new(),
+                alleys: Vec::new(),
+                trees: Vec::new(),
+            });
+            entry.alleys.push(r);
+        }
+    }
+
+    for t in export.trees {
+        let cx = (f64::from(t.x) / CHUNK_SIZE_M).floor() as i32;
+        let cz = (f64::from(t.z) / CHUNK_SIZE_M).floor() as i32;
+        let entry = chunk_map.entry((cx, cz)).or_insert_with(|| WebChunkPayload {
+            cx,
+            cz,
+            buildings: Vec::new(),
+            alleys: Vec::new(),
+            trees: Vec::new(),
+        });
+        entry.trees.push(t);
+    }
+
+    let mut available_chunks: Vec<[i32; 2]> = chunk_map.keys().map(|&(cx, cz)| [cx, cz]).collect();
+    available_chunks.sort_unstable();
+
+    println!(
+        "Spatial Chunk Arena [{area_key}]: {} HLOD skyline towers, {} C0/C1 arteries, {} streamable 256m chunks",
+        hlod_buildings.len(),
+        base_roads.len(),
+        available_chunks.len()
+    );
 
     let scene = Arc::new(SaigonWebScene {
         area: area_key.to_string(),
         source: export.source,
         is_real_osm: true,
+        streaming_enabled: true,
         available_areas: available_areas.to_vec(),
+        available_chunks,
         datum_lat: export.datum_lat,
         datum_lon: export.datum_lon,
         chunk_size_m: export.chunk_size_m,
         report: export.report,
         landmarks,
-        roads: export.roads,
-        buildings: export.buildings,
+        roads: base_roads,
+        buildings: hlod_buildings,
         waterways: export.waterways,
         parks: export.parks,
-        trees: export.trees,
+        trees: Vec::new(),
         traffic_signals: export.traffic_signals,
     });
 
@@ -464,6 +632,7 @@ fn load_compiled_area(
     let urban = SaigonUrbanSim::new(compiled_graph, target_npcs, macro_population, 0x5A16_9999);
     Some(LoadedArea {
         scene,
+        chunks: Arc::new(chunk_map),
         traffic: RwLock::new(traffic),
         urban: RwLock::new(urban),
     })
@@ -510,6 +679,31 @@ fn serve_area(state: &AppState, area: &str) -> (StatusCode, Json<serde_json::Val
             Json(serde_json::json!({ "error": format!("Area '{area}' not compiled yet") })),
         )
     }
+}
+
+async fn api_chunks_batch(
+    State(state): State<AppState>,
+    Query(q): Query<ChunkBatchQuery>,
+) -> impl IntoResponse {
+    let Some(loaded) = state.areas.get(&state.primary_area) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "chunks": [] })),
+        );
+    };
+    let mut out = Vec::new();
+    for token in q.keys.split(',').take(48) {
+        if let Some((cx_s, cz_s)) = token.trim().split_once('_')
+            && let (Ok(cx), Ok(cz)) = (cx_s.parse::<i32>(), cz_s.parse::<i32>())
+            && let Some(chunk) = loaded.chunks.get(&(cx, cz))
+        {
+            out.push(chunk);
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "chunks": out })),
+    )
 }
 
 async fn api_project(Query(q): Query<ProjectQuery>) -> impl IntoResponse {
@@ -669,6 +863,52 @@ async fn api_road_closure(
     )
 }
 
+async fn api_get_save() -> impl IntoResponse {
+    match fs::read_to_string(SAVE_FILE_PATH) {
+        Ok(raw) => match serde_json::from_str::<PlayerSaveState>(&raw) {
+            Ok(save) => (
+                StatusCode::OK,
+                Json(serde_json::json!({ "exists": true, "save": save })),
+            ),
+            Err(_) => (
+                StatusCode::OK,
+                Json(serde_json::json!({ "exists": false })),
+            ),
+        },
+        Err(_) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "exists": false })),
+        ),
+    }
+}
+
+async fn api_post_save(Json(save): Json<PlayerSaveState>) -> impl IntoResponse {
+    if let Some(parent) = Path::new(SAVE_FILE_PATH).parent()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        );
+    }
+    match serde_json::to_string_pretty(&save) {
+        Ok(body) => match fs::write(SAVE_FILE_PATH, body) {
+            Ok(()) => (
+                StatusCode::OK,
+                Json(serde_json::json!({ "saved": true, "path": SAVE_FILE_PATH })),
+            ),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            ),
+        },
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
 async fn ws_telemetry(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws(socket, state))
 }
@@ -691,9 +931,11 @@ async fn main() {
     let plan = ThreadPoolPlan::detect();
     let all_landmarks = build_hero_landmarks();
 
-    // Pick and load ONLY the largest available compiled TP.HCM city dataset into RAM
+    // Pick and load ONLY the largest available compiled TP.HCM city dataset into RAM (V2 > V1b > V1a)
     let (primary_area, primary_dir, target_vehicles, target_npcs) =
-        if Path::new("data/compiled/v1b/city_export.json").exists() {
+        if Path::new("data/compiled/v2/city_export.json").exists() {
+            ("v2".to_string(), Path::new("data/compiled/v2"), 2_400, 900)
+        } else if Path::new("data/compiled/v1b/city_export.json").exists() {
             ("v1b".to_string(), Path::new("data/compiled/v1b"), 2_000, 800)
         } else {
             ("v1a".to_string(), Path::new("data/compiled/v1a"), 1_500, 550)
@@ -825,6 +1067,7 @@ async fn main() {
         .route("/api/info", get(api_info))
         .route("/api/scene", get(api_scene_query))
         .route("/api/scene/v1a", get(api_scene_v1a))
+        .route("/api/chunks", get(api_chunks_batch))
         .route("/api/project", get(api_project))
         .route("/api/sim/timescale", post(api_set_timescale))
         .route("/api/sim/timeofday", post(api_set_time_of_day))
@@ -833,6 +1076,7 @@ async fn main() {
         .route("/api/sim/weather", post(api_set_weather))
         .route("/api/sim/signal_cycle", post(api_set_signal_cycle))
         .route("/api/sim/road_closure", post(api_road_closure))
+        .route("/api/save", get(api_get_save).post(api_post_save))
         .route("/ws/telemetry", get(ws_telemetry))
         .layer(cors)
         .with_state(state);

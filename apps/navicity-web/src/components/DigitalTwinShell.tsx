@@ -1,23 +1,31 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Award,
+  Backpack,
   Ban,
   Bike,
   Car,
+  CheckCircle2,
   Clock,
   CloudRain,
+  Coffee,
   Compass,
   Cpu,
+  Download,
   Eye,
+  Flag,
   Flame,
   Footprints,
   Layers,
   MapPin,
+  MessageCircle,
   Navigation,
   Radio,
   RotateCcw,
+  Save,
   Scale,
   ShieldAlert,
   ShieldCheck,
@@ -25,20 +33,36 @@ import {
   TrafficCone,
   Upload,
   Users,
+  Volume2,
+  VolumeX,
+  Wallet,
   X,
   Zap,
 } from "lucide-react";
 import SaigonViewport3D from "./SaigonViewport3D";
+import SaigonMinimap from "./SaigonMinimap";
+import { SaigonAudioEngine } from "./SaigonAudioEngine";
 import { SAIGON_CHARACTERS, type CharacterId } from "./SaigonCharacterRig";
 import { SAIGON_VEHICLE_SPECS } from "./SaigonVehicleGarage";
+import {
+  buildSaigonMissions,
+  buildSaigonNpcDialogue,
+  NPC_ARCHETYPE_NAMES,
+  SAIGON_STREET_FOOD_MENU,
+  type MissionProgress,
+  type SaigonMission,
+  type SaigonShopItem,
+} from "./SaigonGameplayData";
 import type {
   CameraFlyTarget,
   CongestionSegmentDto,
   ControlMode,
   LayerVisibility,
   LandmarkDto,
+  NearbyInteractable,
   PedestrianSnapshotDto,
   PlayerHudTelemetry,
+  PlayerSaveStateDto,
   ProjectResponse,
   RoadClosureZoneDto,
   SaigonWebScene,
@@ -156,12 +180,89 @@ export default function DigitalTwinShell() {
   const weatherRef = useRef<WeatherStateDto>(hud.weather);
   const secondsOfDayRef = useRef<number>(7 * 3600);
 
-  // GTA 5 hotkeys: ESC exits to Observer, F enters/exits vehicle, V cycles Garage vehicles!
+  // Phase 10: Saigon Gameplay State (Wallet VNĐ, Missions, Sidewalk Shop, NPC Dialogue, Inventory, Save/Load)
+  const [moneyVnd, setMoneyVnd] = useState<number>(1_500_000);
+  const [inventory, setInventory] = useState<Record<string, number>>({ ca_phe_sua_da: 1 });
+  const [completedMissions, setCompletedMissions] = useState<string[]>([]);
+  const [activeMission, setActiveMission] = useState<MissionProgress | null>(null);
+  const [nearbyItem, setNearbyItem] = useState<NearbyInteractable | null>(null);
+  const [showMissionModal, setShowMissionModal] = useState<boolean>(false);
+  const [showInventoryModal, setShowInventoryModal] = useState<boolean>(false);
+  const [showShopModal, setShowShopModal] = useState<boolean>(false);
+  const [activeDialogue, setActiveDialogue] = useState<{
+    speaker: string;
+    lines: string[];
+    tip: string;
+  } | null>(null);
+  const [gameplayToast, setGameplayToast] = useState<{ title: string; subtitle: string } | null>(
+    null
+  );
+  const [playerTeleport, setPlayerTeleport] = useState<{
+    x: number;
+    z: number;
+    yaw: number;
+    nonce: number;
+  } | null>(null);
+  const [nitroRefillNonce, setNitroRefillNonce] = useState<number>(0);
+  const [audioEnabled, setAudioEnabled] = useState<boolean>(false);
+  const [streamStats, setStreamStats] = useState<{ loaded: number; total: number }>({
+    loaded: 0,
+    total: 0,
+  });
+  const audioRef = useRef<SaigonAudioEngine | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const nearbyRef = useRef<NearbyInteractable | null>(null);
+  nearbyRef.current = nearbyItem;
+
+  useEffect(() => {
+    const engine = new SaigonAudioEngine();
+    audioRef.current = engine;
+    return () => {
+      engine.dispose();
+      audioRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    audioRef.current?.update(
+      controlMode,
+      vehicleId,
+      playerHud.speedKmh,
+      playerHud.nitroActive,
+      hud.weather.rain_intensity
+    );
+  }, [controlMode, vehicleId, playerHud.speedKmh, playerHud.nitroActive, hud.weather.rain_intensity]);
+
+  const showToast = useCallback((title: string, subtitle: string) => {
+    setGameplayToast({ title, subtitle });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setGameplayToast(null), 4500);
+  }, []);
+
+  const missions = useMemo(
+    () => buildSaigonMissions(sceneData?.landmarks ?? []),
+    [sceneData?.landmarks]
+  );
+  const currentMissionObj: SaigonMission | null = useMemo(() => {
+    if (!activeMission) return null;
+    return missions.find((m) => m.id === activeMission.missionId) ?? null;
+  }, [activeMission, missions]);
+  const currentMissionStep =
+    currentMissionObj && activeMission
+      ? currentMissionObj.steps[activeMission.stepIndex] ?? null
+      : null;
+
+  // GTA 5 hotkeys: ESC closes modals / exits to Observer, F enters/exits vehicle, V cycles Garage, E interacts!
   useEffect(() => {
     const vehicleOrder: VehicleId[] = ["motorbike", "supercar", "vinfast", "police"];
     const onHotkey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === "Escape") {
+        setShowLegalModal(false);
+        setShowMissionModal(false);
+        setShowInventoryModal(false);
+        setShowShopModal(false);
+        setActiveDialogue(null);
         setControlMode("observer");
         setClosureToolActive(false);
       } else if (e.code === "KeyF") {
@@ -171,11 +272,28 @@ export default function DigitalTwinShell() {
         setClosureToolActive(false);
         setControlMode("vehicle");
         setVehicleId((prev) => vehicleOrder[(vehicleOrder.indexOf(prev) + 1) % vehicleOrder.length]);
+      } else if (e.code === "KeyH" && !e.repeat) {
+        audioRef.current?.playHorn(vehicleId);
+      } else if (e.code === "KeyE" && !e.repeat) {
+        const nb = nearbyRef.current;
+        if (!nb) return;
+        if (nb.kind === "stall") {
+          setShowShopModal(true);
+        } else if (nb.kind === "npc") {
+          setActiveDialogue(
+            buildSaigonNpcDialogue(
+              nb.archetype ?? 0,
+              characterId,
+              weatherRef.current,
+              secondsOfDayRef.current
+            )
+          );
+        }
       }
     };
     window.addEventListener("keydown", onHotkey);
     return () => window.removeEventListener("keydown", onHotkey);
-  }, []);
+  }, [characterId, vehicleId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -373,6 +491,7 @@ export default function DigitalTwinShell() {
   }, []);
 
   const handleTrafficViolation = useCallback((ev: TrafficViolationEvent) => {
+    audioRef.current?.playChime("alert");
     setLicensePoints((prev) => Math.max(0, prev - ev.pointsDeducted));
     setTotalFineVnd((prev) => prev + ev.fineVnd);
     setActiveViolation(ev);
@@ -386,6 +505,159 @@ export default function DigitalTwinShell() {
     setActiveViolation(null);
   };
 
+  const startMission = (m: SaigonMission) => {
+    setCharacterId(m.recommendedCharacter);
+    setVehicleId(m.recommendedVehicle);
+    setControlMode("vehicle");
+    setActiveMission({
+      missionId: m.id,
+      stepIndex: 0,
+      startedLicensePoints: licensePoints,
+    });
+    setShowMissionModal(false);
+    showToast(`Bắt đầu: ${m.title}`, `Đi theo cột sáng GPS tới: ${m.steps[0].label}`);
+  };
+
+  const handleReachWaypoint = useCallback(() => {
+    if (!activeMission || !currentMissionObj) return;
+    const nextIdx = activeMission.stepIndex + 1;
+    if (nextIdx < currentMissionObj.steps.length) {
+      audioRef.current?.playChime("success");
+      setActiveMission({ ...activeMission, stepIndex: nextIdx });
+      showToast(
+        `Đã hoàn thành chặng ${nextIdx}/${currentMissionObj.steps.length}!`,
+        `Điểm tiếp theo: ${currentMissionObj.steps[nextIdx].label}`
+      );
+    } else {
+      const safeBonus =
+        licensePoints >= activeMission.startedLicensePoints
+          ? currentMissionObj.safeDrivingBonusVnd
+          : 0;
+      const totalEarned = currentMissionObj.rewardVnd + safeBonus;
+      audioRef.current?.playChime("success");
+      setMoneyVnd((prev) => prev + totalEarned);
+      setCompletedMissions((prev) =>
+        prev.includes(currentMissionObj.id) ? prev : [...prev, currentMissionObj.id]
+      );
+      setActiveMission(null);
+      showToast(
+        `HOÀN THÀNH NHIỆM VỤ! +${totalEarned.toLocaleString("vi-VN")} đ`,
+        safeBonus > 0
+          ? `Gồm +${safeBonus.toLocaleString("vi-VN")} đ Thưởng An toàn Giao thông (Không mất điểm GPLX)!`
+          : currentMissionObj.title
+      );
+    }
+  }, [activeMission, currentMissionObj, licensePoints, showToast]);
+
+  const buyShopItem = (item: SaigonShopItem) => {
+    if (moneyVnd < item.priceVnd) {
+      showToast("Không đủ số dư VNĐ", "Hãy hoàn thành nhiệm vụ Sài Gòn để kiếm thêm thu nhập.");
+      return;
+    }
+    setMoneyVnd((prev) => prev - item.priceVnd);
+    setInventory((prev) => ({ ...prev, [item.id]: (prev[item.id] ?? 0) + 1 }));
+    showToast(
+      `Đã mua ${item.emoji} ${item.name}`,
+      `-${item.priceVnd.toLocaleString("vi-VN")} đ · Đã cất vào Túi đồ`
+    );
+  };
+
+  const useInventoryItem = (item: SaigonShopItem) => {
+    const count = inventory[item.id] ?? 0;
+    if (count <= 0) return;
+    setInventory((prev) => ({ ...prev, [item.id]: Math.max(0, (prev[item.id] ?? 1) - 1) }));
+    setNitroRefillNonce((n) => n + 1);
+    showToast(`Đã dùng ${item.emoji} ${item.name}`, "Năng lượng & bình Nitro (NOS) đã đầy 100%!");
+  };
+
+  const handleSaveGame = async () => {
+    const payload: PlayerSaveStateDto = {
+      character_id: characterId,
+      vehicle_id: vehicleId,
+      x: playerHud.x,
+      z: playerHud.z,
+      yaw: (playerHud.headingDeg * Math.PI) / 180,
+      money_vnd: moneyVnd,
+      license_points: licensePoints,
+      total_fine_vnd: totalFineVnd,
+      completed_missions: completedMissions,
+      inventory,
+      saved_at_iso: new Date().toISOString(),
+    };
+    try {
+      localStorage.setItem("navicity_saigon_save", JSON.stringify(payload));
+      const res = await fetch(`${API_BASE}/api/save`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) {
+        showToast(
+          "Đã lưu tiến trình thành phố!",
+          "Ghi vào Rust data/saves/saigon_profile.json & bộ nhớ trình duyệt."
+        );
+      } else {
+        showToast("Đã lưu tạm trên trình duyệt", "Không kết nối được API lưu của Rust.");
+      }
+    } catch {
+      showToast("Đã lưu tạm trên trình duyệt", "Lưu cục bộ qua localStorage.");
+    }
+  };
+
+  const handleLoadGame = async () => {
+    let loaded: PlayerSaveStateDto | null = null;
+    try {
+      const res = await fetch(`${API_BASE}/api/save`);
+      if (res.ok) {
+        const json = await res.json();
+        if (json.exists && json.save) loaded = json.save as PlayerSaveStateDto;
+      }
+    } catch {
+      // fallback to localStorage
+    }
+    if (!loaded) {
+      const raw = localStorage.getItem("navicity_saigon_save");
+      if (raw) {
+        try {
+          loaded = JSON.parse(raw) as PlayerSaveStateDto;
+        } catch {
+          loaded = null;
+        }
+      }
+    }
+    if (!loaded) {
+      showToast("Chưa có dữ liệu đã lưu", "Hãy bấm nút Lưu trước để lưu vị trí, tiền VNĐ & túi đồ.");
+      return;
+    }
+    if (loaded.character_id === "minh" || loaded.character_id === "khang" || loaded.character_id === "long") {
+      setCharacterId(loaded.character_id);
+    }
+    if (
+      loaded.vehicle_id === "motorbike" ||
+      loaded.vehicle_id === "supercar" ||
+      loaded.vehicle_id === "vinfast" ||
+      loaded.vehicle_id === "police"
+    ) {
+      setVehicleId(loaded.vehicle_id);
+    }
+    setMoneyVnd(loaded.money_vnd);
+    setLicensePoints(loaded.license_points);
+    setTotalFineVnd(loaded.total_fine_vnd);
+    setCompletedMissions(loaded.completed_missions ?? []);
+    setInventory(loaded.inventory ?? {});
+    setPlayerTeleport({ x: loaded.x, z: loaded.z, yaw: loaded.yaw, nonce: Date.now() });
+    setControlMode("vehicle");
+    showToast(
+      "Đã khôi phục dữ liệu thành phố!",
+      `Ví: ${loaded.money_vnd.toLocaleString("vi-VN")} đ · GPLX: ${loaded.license_points}/12đ`
+    );
+  };
+
+  const handleNearby = useCallback((item: NearbyInteractable | null) => setNearbyItem(item), []);
+  const handleStreamStats = useCallback(
+    (s: { loaded: number; total: number }) => setStreamStats(s),
+    []
+  );
   const handleFps = useCallback((val: number) => setFps(val), []);
   const handlePlayerHud = useCallback((t: PlayerHudTelemetry) => setPlayerHud(t), []);
   const handleSelectPoint = useCallback(
@@ -399,6 +671,7 @@ export default function DigitalTwinShell() {
     <div className="relative h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 select-none">
       {/* Full-Viewport Three.js 3D Saigon Canvas */}
       <SaigonViewport3D
+        apiBase={API_BASE}
         sceneData={sceneData}
         vehiclesRef={vehiclesRef}
         signalsRef={signalsRef}
@@ -417,9 +690,23 @@ export default function DigitalTwinShell() {
         licenseSuspended={licensePoints <= 0}
         closureToolActive={closureToolActive}
         flyTarget={flyTarget}
+        missionWaypoint={
+          currentMissionStep && currentMissionObj
+            ? {
+                x: currentMissionStep.x,
+                z: currentMissionStep.z,
+                color: currentMissionObj.accentHex,
+              }
+            : null
+        }
+        playerTeleport={playerTeleport}
+        nitroRefillNonce={nitroRefillNonce}
         onFpsSample={handleFps}
         onPlayerTelemetry={handlePlayerHud}
         onTrafficViolation={handleTrafficViolation}
+        onReachWaypoint={handleReachWaypoint}
+        onNearbyInteractable={handleNearby}
+        onStreamStats={handleStreamStats}
         onSelectPoint={handleSelectPoint}
         onPlaceRoadClosure={handlePlaceRoadClosure}
       />
@@ -453,10 +740,27 @@ export default function DigitalTwinShell() {
                 {wsStatus === "live" ? "WS Live" : wsStatus}
               </span>
 
-              {/* Unified Largest TP.HCM City Scope Badge */}
+              {/* Unified Largest TP.HCM City Scope Badge (V2 8 Districts ~93 km²) */}
               <span className="inline-flex items-center rounded-md border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
-                TP.HCM · Q.1 – Q.3 – Bình Thạnh
+                TP.HCM · 8 Quận Trung Tâm (~93 km²)
               </span>
+
+              {/* Procedural WebAudio Saigon Sound Toggle */}
+              <button
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  if (audioRef.current) setAudioEnabled(audioRef.current.toggle());
+                }}
+                title="Bật/tắt âm thanh Sài Gòn (Động cơ, Mưa nhiệt đới, Còi xe phím H)"
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold transition ${
+                  audioEnabled
+                    ? "border-sky-400 bg-sky-500/20 text-sky-200"
+                    : "border-slate-700 bg-slate-950/70 text-slate-400 hover:text-white"
+                }`}
+              >
+                {audioEnabled ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
+                {audioEnabled ? "Âm thanh: BẬT" : "Âm thanh"}
+              </button>
 
               {/* Vietnam Legal Compliance Policy Modal Trigger */}
               <button
@@ -562,45 +866,94 @@ export default function DigitalTwinShell() {
             </div>
             <p className="text-[10px] text-slate-400">
               {sceneData?.is_real_osm
-                ? `${sceneData.report.buildings_extracted.toLocaleString()} nhà · ${sceneData.report.road_polylines.toLocaleString()} đường/hẻm · ${sceneData.report.tropical_trees.toLocaleString()} cây · ${sceneData.report.traffic_signals} đèn đỏ`
+                ? `${sceneData.report.buildings_extracted.toLocaleString()} nhà · ${sceneData.report.road_polylines.toLocaleString()} đường/hẻm · ${sceneData.report.tropical_trees.toLocaleString()} cây · ${sceneData.report.traffic_signals.toLocaleString()} đèn đỏ${
+                    streamStats.total > 0
+                      ? ` · Streaming ${streamStats.loaded}/${streamStats.total} chunks`
+                      : ""
+                  }`
                 : "Đang nạp dữ liệu UTM 48N..."}
             </p>
           </div>
         </div>
 
-        {/* Live Telemetry Bar */}
-        <div className="pointer-events-auto flex flex-wrap items-center gap-2.5 rounded-xl border border-slate-700/60 bg-slate-900/85 px-3.5 py-2 text-xs shadow-xl backdrop-blur-md">
-          <div className="flex items-center gap-1 border-r border-slate-700/70 pr-2.5">
+        {/* Live Telemetry + Phase 10 Wallet / Missions / Inventory / Save-Load Bar */}
+        <div className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-xl border border-slate-700/60 bg-slate-900/85 px-3 py-2 text-xs shadow-xl backdrop-blur-md">
+          <div className="flex items-center gap-1 border-r border-slate-700/70 pr-2">
+            <Wallet className="h-3.5 w-3.5 text-amber-400" />
+            <span className="font-mono font-bold text-amber-300">
+              {moneyVnd.toLocaleString("vi-VN")} đ
+            </span>
+          </div>
+          <button
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setShowMissionModal(true);
+            }}
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-bold transition ${
+              activeMission
+                ? "bg-amber-400 text-slate-950"
+                : "border border-slate-700 bg-slate-950/70 text-slate-200 hover:border-amber-400"
+            }`}
+          >
+            <Flag className="h-3 w-3" />
+            Nhiệm vụ ({completedMissions.length}/{missions.length})
+          </button>
+          <button
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setShowInventoryModal(true);
+            }}
+            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950/70 px-2 py-0.5 text-[10px] font-semibold text-slate-200 transition hover:border-sky-400"
+          >
+            <Backpack className="h-3 w-3 text-sky-400" />
+            Túi đồ ({Object.values(inventory).reduce((a, b) => a + b, 0)})
+          </button>
+          <div className="inline-flex items-center gap-0.5 border-r border-slate-700/70 pr-2">
+            <button
+              onClick={(e) => {
+                e.currentTarget.blur();
+                handleSaveGame();
+              }}
+              title="Lưu trạng thái (Vị trí, Tiền VNĐ, Túi đồ, Nhiệm vụ, Điểm GPLX)"
+              className="inline-flex items-center gap-1 rounded-l-md border border-slate-700 bg-slate-950/70 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 transition hover:bg-emerald-500/20"
+            >
+              <Save className="h-3 w-3" /> Lưu
+            </button>
+            <button
+              onClick={(e) => {
+                e.currentTarget.blur();
+                handleLoadGame();
+              }}
+              title="Nạp lại tiến trình đã lưu"
+              className="inline-flex items-center gap-1 rounded-r-md border border-l-0 border-slate-700 bg-slate-950/70 px-2 py-0.5 text-[10px] font-semibold text-sky-300 transition hover:bg-sky-500/20"
+            >
+              <Download className="h-3 w-3" /> Nạp
+            </button>
+          </div>
+          <div className="flex items-center gap-1 border-r border-slate-700/70 pr-2">
             <Activity className="h-3.5 w-3.5 text-emerald-400" />
             <span className="font-mono font-semibold text-emerald-300">{fps.toFixed(0)} FPS</span>
           </div>
-          <div className="flex items-center gap-1 border-r border-slate-700/70 pr-2.5">
+          <div className="flex items-center gap-1 border-r border-slate-700/70 pr-2">
             <Clock className="h-3.5 w-3.5 text-amber-400" />
             <span className="font-mono font-semibold text-amber-200">{hud.hhmmss}</span>
           </div>
-          <div className="flex items-center gap-1 border-r border-slate-700/70 pr-2.5">
+          <div className="flex items-center gap-1 border-r border-slate-700/70 pr-2">
             <CloudRain className="h-3.5 w-3.5 text-sky-400" />
             <span className="font-mono text-sky-200">
-              {hud.weather.temperature_c.toFixed(1)}°C · Ẩm {hud.weather.humidity_pct}%
+              {hud.weather.temperature_c.toFixed(1)}°C
               {hud.weather.road_wetness > 0.1
-                ? ` · Đường ướt ${Math.round(hud.weather.road_wetness * 100)}%`
+                ? ` · Ướt ${Math.round(hud.weather.road_wetness * 100)}%`
                 : ""}
             </span>
           </div>
-          <div className="flex items-center gap-1 border-r border-slate-700/70 pr-2.5">
+          <div className="flex items-center gap-1">
             <Navigation className="h-3.5 w-3.5 text-sky-400" />
             <span className="font-mono text-slate-200">
-              {hud.metrics.active_vehicles.toLocaleString()} xe ·{" "}
-              {hud.metrics.avg_speed_kmh.toFixed(0)} km/h
+              {hud.metrics.active_vehicles.toLocaleString()} xe
             </span>
           </div>
-          <div className="flex items-center gap-1 border-r border-slate-700/70 pr-2.5">
-            <TrafficCone className="h-3.5 w-3.5 text-rose-400" />
-            <span className="font-mono text-amber-300">
-              Hẻm thông: {hud.metrics.bikes_in_through_alleys}
-            </span>
-          </div>
-          <div className="flex items-center gap-1">
+          <div className="hidden items-center gap-1 xl:flex">
             <Cpu className="h-3.5 w-3.5 text-violet-400" />
             <span className="font-mono text-slate-300">
               {info ? `${info.hardware.logical_cpus} CPUs` : "..."}
@@ -609,8 +962,12 @@ export default function DigitalTwinShell() {
         </div>
       </header>
 
-      {/* Left Sidebar: Landmarks, Weather & Time, Layers */}
-      <aside className="absolute top-20 bottom-4 left-3 z-20 flex w-72 flex-col gap-2.5 overflow-y-auto pr-1">
+      {/* Left Sidebar: Landmarks, Weather & Time, Layers (Leaves dedicated bottom-left slot for GTA Minimap!) */}
+      <aside
+        className={`absolute top-20 left-3 z-20 flex w-72 flex-col gap-2.5 overflow-y-auto pr-1 ${
+          controlMode !== "observer" ? "bottom-48" : "bottom-7"
+        }`}
+      >
         {/* Saigon Landmarks */}
         <section className="rounded-xl border border-slate-700/60 bg-slate-900/82 p-3 shadow-xl backdrop-blur-md">
           <div className="mb-1.5 flex items-center gap-2 text-xs font-semibold tracking-wider text-slate-300 uppercase">
@@ -872,6 +1229,314 @@ export default function DigitalTwinShell() {
         </section>
       </aside>
 
+      {/* Phase 10: Active Mission Objective Tracker Banner (Top-Center) */}
+      {currentMissionObj && currentMissionStep && activeMission && (
+        <div className="pointer-events-auto absolute top-[4.5rem] left-1/2 z-30 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-amber-400/60 bg-slate-900/92 px-4 py-2 shadow-2xl backdrop-blur-md">
+          <Flag className="h-4 w-4 shrink-0" style={{ color: currentMissionObj.accentHex }} />
+          <div>
+            <div className="flex items-center gap-2 text-[11px] font-bold text-white">
+              <span>
+                Chặng {activeMission.stepIndex + 1}/{currentMissionObj.steps.length}:{" "}
+                {currentMissionStep.label}
+              </span>
+              <span className="rounded bg-amber-400/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                {Math.round(
+                  Math.hypot(
+                    currentMissionStep.x - playerHud.x,
+                    currentMissionStep.z - playerHud.z
+                  )
+                )}
+                m
+              </span>
+            </div>
+            <div className="text-[10px] text-slate-400">
+              Thưởng: +{currentMissionObj.rewardVnd.toLocaleString("vi-VN")} đ · An toàn GT: +
+              {currentMissionObj.safeDrivingBonusVnd.toLocaleString("vi-VN")} đ
+            </div>
+          </div>
+          <button
+            onClick={() => setActiveMission(null)}
+            title="Hủy nhiệm vụ hiện tại"
+            className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Phase 10: Gameplay Reward / Save-Load Toast */}
+      {gameplayToast && (
+        <div className="pointer-events-none absolute top-32 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2.5 rounded-xl border border-emerald-400/60 bg-emerald-950/92 px-4 py-2 shadow-2xl backdrop-blur-md">
+          <Award className="h-5 w-5 shrink-0 text-emerald-300" />
+          <div>
+            <div className="text-xs font-extrabold text-emerald-100">{gameplayToast.title}</div>
+            <div className="text-[10px] text-emerald-300">{gameplayToast.subtitle}</div>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 10: GTA 5 Bottom-Left Live GPS Minimap Radar */}
+      {controlMode !== "observer" && (
+        <div className="pointer-events-auto absolute bottom-8 left-3 z-30">
+          <SaigonMinimap
+            sceneData={sceneData}
+            playerHud={playerHud}
+            vehiclesRef={vehiclesRef}
+            stallsRef={stallsRef}
+            waypoint={
+              currentMissionStep && currentMissionObj
+                ? {
+                    x: currentMissionStep.x,
+                    z: currentMissionStep.z,
+                    label: currentMissionStep.label,
+                    color: currentMissionObj.accentHex,
+                  }
+                : null
+            }
+          />
+        </div>
+      )}
+
+      {/* Phase 10: Contextual [E] Interaction Prompt (Nearest Sidewalk Stall or Vietnamese NPC) */}
+      {nearbyItem && controlMode !== "observer" && !showShopModal && !activeDialogue && (
+        <button
+          onClick={(e) => {
+            e.currentTarget.blur();
+            if (nearbyItem.kind === "stall") {
+              setShowShopModal(true);
+            } else {
+              setActiveDialogue(
+                buildSaigonNpcDialogue(
+                  nearbyItem.archetype ?? 0,
+                  characterId,
+                  hud.weather,
+                  secondsOfDayRef.current
+                )
+              );
+            }
+          }}
+          className="pointer-events-auto absolute bottom-32 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-full border border-amber-400/80 bg-slate-900/95 px-4 py-1.5 text-xs font-bold text-amber-200 shadow-2xl backdrop-blur-md transition hover:scale-105"
+        >
+          <span className="rounded bg-amber-400 px-1.5 py-0.5 font-mono text-[10px] font-black text-slate-950">
+            E
+          </span>
+          {nearbyItem.kind === "stall" ? (
+            <>
+              <Coffee className="h-3.5 w-3.5 text-amber-400" />
+              Ghé Quán vỉa hè Sài Gòn ({nearbyItem.distM.toFixed(0)}m)
+            </>
+          ) : (
+            <>
+              <MessageCircle className="h-3.5 w-3.5 text-sky-400" />
+              Trò chuyện với {NPC_ARCHETYPE_NAMES[nearbyItem.archetype ?? 0] ?? "Người dân"} (
+              {nearbyItem.distM.toFixed(0)}m)
+            </>
+          )}
+        </button>
+      )}
+
+      {/* Phase 10: Mission Board Modal */}
+      {showMissionModal && (
+        <div className="pointer-events-auto absolute inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+          <div className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-amber-400/40 bg-slate-900 p-5 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between border-b border-slate-700 pb-3">
+              <div className="flex items-center gap-2.5">
+                <Flag className="h-5 w-5 text-amber-400" />
+                <div>
+                  <h2 className="text-sm font-bold text-white">
+                    Nhiệm Vụ Đô Thị TP.HCM (12+ Lành Mạnh)
+                  </h2>
+                  <p className="text-[11px] text-slate-400">
+                    Lái xe tuân thủ Luật GTĐB 2024 để nhận thêm Thưởng An toàn Giao thông!
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setShowMissionModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 gap-3">
+              {missions.map((m) => {
+                const done = completedMissions.includes(m.id);
+                const isRunning = activeMission?.missionId === m.id;
+                return (
+                  <div
+                    key={m.id}
+                    className="flex flex-col justify-between gap-2 rounded-xl border border-slate-700/80 bg-slate-950/70 p-3.5 sm:flex-row sm:items-center"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="h-2.5 w-2.5 rounded-full"
+                          style={{ backgroundColor: m.accentHex }}
+                        />
+                        <span className="text-xs font-bold text-white">{m.title}</span>
+                        {done && (
+                          <span className="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                            <CheckCircle2 className="h-3 w-3" /> Đã xong
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-400">{m.subtitle}</p>
+                      <div className="flex flex-wrap gap-2 text-[10px]">
+                        <span className="font-mono font-bold text-amber-300">
+                          Thưởng: +{m.rewardVnd.toLocaleString("vi-VN")} đ
+                        </span>
+                        <span className="font-mono text-emerald-300">
+                          + Thưởng An toàn GT: {m.safeDrivingBonusVnd.toLocaleString("vi-VN")} đ
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => startMission(m)}
+                      className={`shrink-0 rounded-lg px-3.5 py-2 text-xs font-bold transition ${
+                        isRunning
+                          ? "bg-amber-400 text-slate-950"
+                          : "bg-sky-600 text-white hover:bg-sky-500"
+                      }`}
+                    >
+                      {isRunning ? "Đang chạy" : done ? "Chơi lại" : "Nhận nhiệm vụ"}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 10: Saigon Sidewalk Street-Food Shop Modal */}
+      {showShopModal && (
+        <div className="pointer-events-auto absolute inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-amber-400/40 bg-slate-900 p-5 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between border-b border-slate-700 pb-3">
+              <div className="flex items-center gap-2">
+                <Coffee className="h-5 w-5 text-amber-400" />
+                <div>
+                  <h2 className="text-sm font-bold text-white">Quán Vỉa Hè Sài Gòn</h2>
+                  <p className="text-[11px] text-amber-300">
+                    Ví của bạn: {moneyVnd.toLocaleString("vi-VN")} đ
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setShowShopModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="space-y-2">
+              {SAIGON_STREET_FOOD_MENU.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex items-center justify-between gap-2 rounded-xl border border-slate-700/70 bg-slate-950/70 p-2.5"
+                >
+                  <div>
+                    <div className="text-xs font-bold text-white">
+                      {item.emoji} {item.name}
+                    </div>
+                    <div className="text-[10px] text-slate-400">{item.description}</div>
+                  </div>
+                  <button
+                    onClick={() => buyShopItem(item)}
+                    className="shrink-0 rounded-lg bg-amber-400 px-3 py-1.5 font-mono text-[11px] font-extrabold text-slate-950 transition hover:bg-amber-300"
+                  >
+                    {item.priceVnd.toLocaleString("vi-VN")} đ
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 10: Player Inventory Drawer Modal */}
+      {showInventoryModal && (
+        <div className="pointer-events-auto absolute inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-sky-400/40 bg-slate-900 p-5 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between border-b border-slate-700 pb-3">
+              <div className="flex items-center gap-2">
+                <Backpack className="h-5 w-5 text-sky-400" />
+                <div>
+                  <h2 className="text-sm font-bold text-white">
+                    Túi Đồ — {SAIGON_CHARACTERS[characterId].fullName}
+                  </h2>
+                  <p className="text-[11px] text-amber-300">
+                    Số dư: {moneyVnd.toLocaleString("vi-VN")} đ · GPLX: {licensePoints}/12đ
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setShowInventoryModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="space-y-2">
+              {SAIGON_STREET_FOOD_MENU.map((item) => {
+                const qty = inventory[item.id] ?? 0;
+                return (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 rounded-xl border border-slate-700/70 bg-slate-950/70 p-2.5"
+                  >
+                    <div>
+                      <div className="text-xs font-bold text-white">
+                        {item.emoji} {item.name}{" "}
+                        <span className="font-mono text-sky-300">×{qty}</span>
+                      </div>
+                      <div className="text-[10px] text-slate-400">{item.description}</div>
+                    </div>
+                    <button
+                      disabled={qty <= 0}
+                      onClick={() => useInventoryItem(item)}
+                      className={`shrink-0 rounded-lg px-3 py-1.5 text-[11px] font-bold transition ${
+                        qty > 0
+                          ? "bg-emerald-500 text-slate-950 hover:bg-emerald-400"
+                          : "cursor-not-allowed bg-slate-800 text-slate-500"
+                      }`}
+                    >
+                      Dùng ngay
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 10: Contextual Vietnamese NPC Dialogue Box */}
+      {activeDialogue && (
+        <div className="pointer-events-auto absolute bottom-36 left-1/2 z-40 w-[92%] max-w-lg -translate-x-1/2 rounded-2xl border border-sky-400/60 bg-slate-900/95 p-4 shadow-2xl backdrop-blur-md">
+          <div className="mb-2 flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-bold text-sky-300">
+              <MessageCircle className="h-4 w-4" />
+              {activeDialogue.speaker}
+            </div>
+            <button
+              onClick={() => setActiveDialogue(null)}
+              className="rounded p-0.5 text-slate-400 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+          <div className="space-y-1.5 text-xs leading-relaxed text-slate-100">
+            {activeDialogue.lines.map((line, idx) => (
+              <p key={idx}>“{line}”</p>
+            ))}
+          </div>
+          <div className="mt-2.5 rounded-lg bg-slate-950/80 px-2.5 py-1.5 text-[10px] text-amber-300">
+            {activeDialogue.tip}
+          </div>
+        </div>
+      )}
+
       {/* Live Vietnam Traffic Law Educational Violation Alert (NĐ 168/2024/NĐ-CP) */}
       {activeViolation && (
         <div className="pointer-events-none absolute top-20 left-1/2 z-40 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-rose-400/70 bg-rose-950/92 px-4 py-2.5 shadow-2xl backdrop-blur-md">
@@ -985,8 +1650,8 @@ export default function DigitalTwinShell() {
             </div>
             <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-300">
               <span>
-                <b>Kéo chuột</b> Xoay 360° · <b>Cuộn</b> Zoom · <b>C</b> Nhìn mặt · <b>V</b> Đổi xe
-                · <b>F</b> Lên/Xuống
+                <b>Kéo chuột</b> Xoay 360° · <b>C</b> Nhìn mặt · <b>H</b> Còi · <b>V</b> Đổi xe ·{" "}
+                <b>F</b> Lên/Xuống
               </span>
               {controlMode === "vehicle" && (
                 <div className="flex items-center gap-1.5">

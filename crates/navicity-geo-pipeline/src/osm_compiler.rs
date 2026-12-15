@@ -361,6 +361,15 @@ impl GeoBBox {
         max_lon: 106.7320,
     };
 
+    /// V2: Greater Central Ho Chi Minh City (`~93 km²`):
+    /// Q.1 + Q.3 + Bình Thạnh + Q.4 + Q.5 (Chợ Lớn) + Q.10 + Phú Nhuận + Thủ Thiêm.
+    pub const V2_GREATER_CENTRAL: Self = Self {
+        min_lat: 10.7420,
+        min_lon: 106.6480,
+        max_lat: 10.8250,
+        max_lon: 106.7420,
+    };
+
     #[inline]
     pub fn contains(&self, lat: f64, lon: f64) -> bool {
         (self.min_lat..=self.max_lat).contains(&lat) && (self.min_lon..=self.max_lon).contains(&lon)
@@ -920,7 +929,7 @@ fn compile_extracted_elements(
             let area = polygon_area_m2(&ring);
             if ring.len() >= 3 && area > 120.0 {
                 // Populate lush tropical trees inside extracted parks (capped cleanly)
-                if trees.len() < 8_000 {
+                if trees.len() < 14_000 {
                     let (mut min_x, mut max_x) = (f64::MAX, f64::MIN);
                     let (mut min_z, mut max_z) = (f64::MAX, f64::MIN);
                     for &[x, z] in &ring {
@@ -929,12 +938,12 @@ fn compile_extracted_elements(
                         min_z = min_z.min(z);
                         max_z = max_z.max(z);
                     }
-                    let spacing = 22.0;
+                    let spacing = 24.0;
                     let mut x = min_x + 8.0;
                     let mut k = *way_id;
-                    while x < max_x - 6.0 && trees.len() < 8_000 {
+                    while x < max_x - 6.0 && trees.len() < 14_000 {
                         let mut z = min_z + 8.0;
-                        while z < max_z - 6.0 && trees.len() < 8_000 {
+                        while z < max_z - 6.0 && trees.len() < 14_000 {
                             k = k.wrapping_add(1);
                             let jx = x + f64::from(deterministic_unit_f32(k, 11) - 0.5) * 10.0;
                             let jz = z + f64::from(deterministic_unit_f32(k, 23) - 0.5) * 10.0;
@@ -963,9 +972,9 @@ fn compile_extracted_elements(
         }
     }
 
-    // Add Saigon tropical boulevard trees along major C0/C1 streets (capped at 10,000 trees)
+    // Add Saigon tropical boulevard trees along major C0/C1 streets (capped at 18,000 trees)
     for (r_idx, road) in road_polylines.iter().enumerate() {
-        if trees.len() >= 10_000 {
+        if trees.len() >= 18_000 {
             break;
         }
         if road.is_bridge || !matches!(road.road_class, RoadClass::C0Arterial | RoadClass::C1UrbanStreet)
@@ -984,9 +993,9 @@ fn compile_extracted_elements(
             let perp_x = -dir_z;
             let perp_z = dir_x;
             let offset = f64::from(road.width_m) * 0.5 + 1.8;
-            let count = (len / 28.0) as usize;
+            let count = (len / 30.0) as usize;
             for i in 1..count {
-                if trees.len() >= 10_000 {
+                if trees.len() >= 18_000 {
                     break;
                 }
                 let t = i as f64 * 28.0;

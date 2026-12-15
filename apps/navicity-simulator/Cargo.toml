@@ -1,0 +1,13 @@
+[package]
+name = "navicity-simulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+navicity-core = { workspace = true }
+navicity-schema = { workspace = true }
+navicity-world = { workspace = true }
+navicity-traffic = { workspace = true }
+navicity-urban = { workspace = true }

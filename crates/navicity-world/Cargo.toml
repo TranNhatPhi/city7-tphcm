@@ -7,3 +7,12 @@ license.workspace = true
 [dependencies]
 navicity-core = { workspace = true }
 navicity-schema = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+navicity-geo-pipeline = { workspace = true }
+navicity-traffic = { workspace = true }
+
+[[bench]]
+name = "saigon_benchmarks"
+harness = false

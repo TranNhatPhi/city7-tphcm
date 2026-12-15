@@ -20,6 +20,7 @@ import type {
   ControlMode,
   LayerVisibility,
   LandmarkDto,
+  NearbyInteractable,
   ParkPolygonDto,
   PedestrianSnapshotDto,
   PlayerHudTelemetry,
@@ -34,9 +35,11 @@ import type {
   VehicleAgentDto,
   VehicleId,
   WeatherStateDto,
+  WebChunkPayloadDto,
 } from "@/types/navicity";
 
 interface SaigonViewport3DProps {
+  apiBase: string;
   sceneData: SaigonWebScene | null;
   vehiclesRef: React.MutableRefObject<VehicleAgentDto[]>;
   signalsRef: React.MutableRefObject<SignalSnapshotDto[]>;
@@ -55,9 +58,15 @@ interface SaigonViewport3DProps {
   licenseSuspended: boolean;
   closureToolActive: boolean;
   flyTarget: CameraFlyTarget | null;
+  missionWaypoint: { x: number; z: number; color: string } | null;
+  playerTeleport: { x: number; z: number; yaw: number; nonce: number } | null;
+  nitroRefillNonce: number;
   onFpsSample: (fps: number) => void;
   onPlayerTelemetry: (t: PlayerHudTelemetry) => void;
   onTrafficViolation: (ev: TrafficViolationEvent) => void;
+  onReachWaypoint: () => void;
+  onNearbyInteractable: (item: NearbyInteractable | null) => void;
+  onStreamStats?: (stats: { loaded: number; total: number }) => void;
   onSelectPoint: (pt: { x: number; z: number; cx: number; cz: number }) => void;
   onPlaceRoadClosure: (x: number, z: number) => void;
 }
@@ -117,6 +126,10 @@ class BuildingColliderGrid {
   private cellSize = 32;
 
   constructor(buildings: BuildingFootprintDto[]) {
+    this.addBuildings(buildings);
+  }
+
+  addBuildings(buildings: BuildingFootprintDto[]): void {
     for (let i = 0; i < buildings.length; i++) {
       const ring = buildings[i].ring_xz;
       if (ring.length < 3) continue;
@@ -279,8 +292,15 @@ function createSaigonFacadeTextures(): {
 function buildFastSaigonBuildings(
   buildings: BuildingFootprintDto[],
   landmarks: LandmarkDto[],
-  facadeTex: { diffuse: THREE.CanvasTexture; emissive: THREE.CanvasTexture }
-): { wallsMesh: THREE.Mesh; roofsMesh: THREE.Mesh; wallMat: THREE.MeshStandardMaterial } | null {
+  facadeTex: { diffuse: THREE.CanvasTexture; emissive: THREE.CanvasTexture },
+  sharedWallMat?: THREE.MeshStandardMaterial,
+  sharedRoofMat?: THREE.MeshStandardMaterial
+): {
+  wallsMesh: THREE.Mesh;
+  roofsMesh: THREE.Mesh;
+  wallMat: THREE.MeshStandardMaterial;
+  roofMat: THREE.MeshStandardMaterial;
+} | null {
   const heroSkip = landmarks.filter(
     (l) => l.id === "bitexco" || l.id === "landmark-81" || l.id === "ba-son-bridge"
   );
@@ -387,15 +407,17 @@ function buildFastSaigonBuildings(
   wallGeo.setAttribute("color", new THREE.Float32BufferAttribute(wCol, 3));
   wallGeo.computeBoundingSphere();
 
-  const wallMat = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    map: facadeTex.diffuse,
-    emissive: new THREE.Color(0xffffff),
-    emissiveMap: facadeTex.emissive,
-    emissiveIntensity: 0.0,
-    roughness: 0.72,
-    metalness: 0.18,
-  });
+  const wallMat =
+    sharedWallMat ??
+    new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: facadeTex.diffuse,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: facadeTex.emissive,
+      emissiveIntensity: 0.0,
+      roughness: 0.72,
+      metalness: 0.18,
+    });
   const wallsMesh = new THREE.Mesh(wallGeo, wallMat);
   wallsMesh.castShadow = true;
   wallsMesh.receiveShadow = true;
@@ -406,18 +428,19 @@ function buildFastSaigonBuildings(
   roofGeo.setAttribute("color", new THREE.Float32BufferAttribute(rCol, 3));
   roofGeo.computeBoundingSphere();
 
-  const roofsMesh = new THREE.Mesh(
-    roofGeo,
-    new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.84, metalness: 0.14 })
-  );
+  const roofMat =
+    sharedRoofMat ??
+    new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.84, metalness: 0.14 });
+  const roofsMesh = new THREE.Mesh(roofGeo, roofMat);
   roofsMesh.castShadow = true;
   roofsMesh.receiveShadow = true;
 
-  return { wallsMesh, roofsMesh, wallMat };
+  return { wallsMesh, roofsMesh, wallMat, roofMat };
 }
 
 function buildFastRoadsMesh(
-  roads: RoadSegmentDto[]
+  roads: RoadSegmentDto[],
+  sharedMat?: THREE.MeshStandardMaterial
 ): { mesh: THREE.Mesh; mat: THREE.MeshStandardMaterial } | null {
   const pos: number[] = [];
   const norm: number[] = [];
@@ -483,15 +506,177 @@ function buildFastRoadsMesh(
   geo.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
   geo.computeBoundingSphere();
 
-  const mat = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    roughness: 0.86, // Dynamically drops to 0.12 when road_wetness -> 1.0!
-    metalness: 0.06,
-    side: THREE.DoubleSide,
-  });
+  const mat =
+    sharedMat ??
+    new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.86, // Dynamically drops to 0.12 when road_wetness -> 1.0!
+      metalness: 0.06,
+      side: THREE.DoubleSide,
+    });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.receiveShadow = true;
   return { mesh, mat };
+}
+
+/**
+ * Generates authentic glowing Vietnamese storefront neon signboard textures (PHỞ BÒ, CÀ PHÊ, CƠM TẤM, BÁNH MÌ).
+ */
+function createSaigonShopSignTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement("canvas");
+  canvas.width = 512;
+  canvas.height = 128;
+  const ctx = canvas.getContext("2d")!;
+
+  ctx.fillStyle = "#b91c1c";
+  ctx.fillRect(0, 0, 512, 128);
+  ctx.strokeStyle = "#facc15";
+  ctx.lineWidth = 8;
+  ctx.strokeRect(6, 6, 500, 116);
+
+  ctx.fillStyle = "#fef08a";
+  ctx.font = "900 44px sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("PHỞ · CÀ PHÊ · BÁNH MÌ", 256, 54);
+
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 22px sans-serif";
+  ctx.fillText("SÀI GÒN — MỞ CỬA 24H", 256, 98);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * Builds intersection zebra crosswalks & night-glowing boulevard streetlamps across major TP.HCM streets.
+ */
+function buildSaigonStreetRealismGroup(
+  roads: RoadSegmentDto[],
+  signals: { x: number; z: number }[]
+): { group: THREE.Group; lampBulbMat: THREE.MeshStandardMaterial } {
+  const group = new THREE.Group();
+  const dummy = new THREE.Object3D();
+
+  // 1. Zebra Crosswalks at signalized OSM intersections (4 crisp white stripes per intersection)
+  const MAX_STRIPES = Math.min(signals.length, 900) * 4;
+  if (MAX_STRIPES > 0) {
+    const cwMesh = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(0.65, 0.06, 4.4),
+      new THREE.MeshBasicMaterial({ color: 0xf1f5f9 }),
+      MAX_STRIPES
+    );
+    let idx = 0;
+    for (let i = 0; i < Math.min(signals.length, 900); i++) {
+      const s = signals[i];
+      for (let b = 0; b < 4; b++) {
+        dummy.position.set(s.x - 1.9 + b * 1.25, 0.48, s.z + 5.2);
+        dummy.rotation.set(0, (i % 2) * (Math.PI / 2), 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        cwMesh.setMatrixAt(idx++, dummy.matrix);
+      }
+    }
+    cwMesh.count = idx;
+    cwMesh.instanceMatrix.needsUpdate = true;
+    cwMesh.frustumCulled = false;
+    group.add(cwMesh);
+  }
+
+  // 2. Night-glowing Boulevard Streetlamps along major C0/C1 streets (up to 1,400 lamps)
+  const lampPts: [number, number][] = [];
+  for (let i = 0; i < roads.length && lampPts.length < 1400; i++) {
+    const r = roads[i];
+    if (r.is_bridge || (r.road_class !== "C0Arterial" && r.road_class !== "C1UrbanStreet")) continue;
+    for (let j = 0; j < r.points_xz.length - 1 && lampPts.length < 1400; j++) {
+      const [x0, z0] = r.points_xz[j];
+      const [x1, z1] = r.points_xz[j + 1];
+      const len = Math.hypot(x1 - x0, z1 - z0);
+      if (len < 34) continue;
+      const steps = Math.floor(len / 52);
+      const dx = (x1 - x0) / len;
+      const dz = (z1 - z0) / len;
+      const off = r.width_m * 0.48 + 0.8;
+      for (let k = 1; k <= steps && lampPts.length < 1400; k++) {
+        const t = k * 52;
+        const side = (k + i) % 2 === 0 ? 1 : -1;
+        lampPts.push([x0 + dx * t - dz * off * side, z0 + dz * t + dx * off * side]);
+      }
+    }
+  }
+
+  const lampBulbMat = new THREE.MeshStandardMaterial({
+    color: 0xfef3c7,
+    emissive: 0xfbbf24,
+    emissiveIntensity: 0.0,
+    roughness: 0.2,
+  });
+
+  if (lampPts.length > 0) {
+    const poleMesh = new THREE.InstancedMesh(
+      new THREE.CylinderGeometry(0.11, 0.16, 7.6, 5),
+      new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.6, metalness: 0.6 }),
+      lampPts.length
+    );
+    const bulbMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.42, 6, 6), lampBulbMat, lampPts.length);
+    for (let i = 0; i < lampPts.length; i++) {
+      const [lx, lz] = lampPts[i];
+      dummy.position.set(lx, 3.8, lz);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      poleMesh.setMatrixAt(i, dummy.matrix);
+
+      dummy.position.set(lx, 7.75, lz);
+      dummy.updateMatrix();
+      bulbMesh.setMatrixAt(i, dummy.matrix);
+    }
+    poleMesh.instanceMatrix.needsUpdate = true;
+    bulbMesh.instanceMatrix.needsUpdate = true;
+    poleMesh.frustumCulled = bulbMesh.frustumCulled = false;
+    group.add(poleMesh, bulbMesh);
+  }
+
+  return { group, lampBulbMat };
+}
+
+/**
+ * Mounts glowing Vietnamese shopfront neon signs onto shophouse facades inside a streamed 256m chunk.
+ */
+function buildChunkShopSignsMesh(
+  buildings: BuildingFootprintDto[],
+  signMat: THREE.MeshStandardMaterial
+): THREE.InstancedMesh | null {
+  const candidates: { x: number; z: number; yaw: number; width: number }[] = [];
+  for (let i = 0; i < buildings.length && candidates.length < 36; i++) {
+    const b = buildings[i];
+    if (b.height_m < 6.5 || b.height_m > 26 || b.ring_xz.length < 3) continue;
+    if (b.osm_id % 4 !== 0) continue;
+    const [x0, z0] = b.ring_xz[0];
+    const [x1, z1] = b.ring_xz[1];
+    const len = Math.hypot(x1 - x0, z1 - z0);
+    if (len < 4.5 || len > 18) continue;
+    candidates.push({
+      x: (x0 + x1) * 0.5,
+      z: (z0 + z1) * 0.5,
+      yaw: -Math.atan2(z1 - z0, x1 - x0),
+      width: Math.min(5.2, len * 0.72),
+    });
+  }
+  if (candidates.length === 0) return null;
+  const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1.15, 0.16), signMat, candidates.length);
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    dummy.position.set(c.x, 3.65, c.z);
+    dummy.rotation.set(0, c.yaw, 0);
+    dummy.scale.set(c.width, 1, 1);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  return mesh;
 }
 
 function buildFastParksMesh(parks: ParkPolygonDto[]): THREE.Mesh | null {
@@ -696,6 +881,7 @@ function buildHeroLandmarkGroup(lm: LandmarkDto): THREE.Group {
 }
 
 export default function SaigonViewport3D({
+  apiBase,
   sceneData,
   vehiclesRef,
   signalsRef,
@@ -714,9 +900,15 @@ export default function SaigonViewport3D({
   licenseSuspended,
   closureToolActive,
   flyTarget,
+  missionWaypoint,
+  playerTeleport,
+  nitroRefillNonce,
   onFpsSample,
   onPlayerTelemetry,
   onTrafficViolation,
+  onReachWaypoint,
+  onNearbyInteractable,
+  onStreamStats,
   onSelectPoint,
   onPlaceRoadClosure,
 }: SaigonViewport3DProps) {
@@ -741,6 +933,28 @@ export default function SaigonViewport3D({
   licenseSuspendedRef.current = licenseSuspended;
   const onViolationRef = useRef(onTrafficViolation);
   onViolationRef.current = onTrafficViolation;
+  const missionWaypointRef = useRef(missionWaypoint);
+  missionWaypointRef.current = missionWaypoint;
+  const onReachWaypointRef = useRef(onReachWaypoint);
+  onReachWaypointRef.current = onReachWaypoint;
+  const onNearbyRef = useRef(onNearbyInteractable);
+  onNearbyRef.current = onNearbyInteractable;
+  const onStreamStatsRef = useRef(onStreamStats);
+  onStreamStatsRef.current = onStreamStats;
+
+  useEffect(() => {
+    if (!playerTeleport) return;
+    playerStateRef.current.x = playerTeleport.x;
+    playerStateRef.current.z = playerTeleport.z;
+    playerStateRef.current.yaw = playerTeleport.yaw;
+    playerStateRef.current.speed = 0;
+  }, [playerTeleport]);
+
+  useEffect(() => {
+    if (nitroRefillNonce > 0) {
+      playerStateRef.current.nitro = 100;
+    }
+  }, [nitroRefillNonce]);
 
   const closureToolRef = useRef(closureToolActive);
   closureToolRef.current = closureToolActive;
@@ -953,11 +1167,55 @@ export default function SaigonViewport3D({
     };
 
     const facadeTex = createSaigonFacadeTextures();
-    let buildingWallMat: THREE.MeshStandardMaterial | null = null;
-    let roadsMat: THREE.MeshStandardMaterial | null = null;
+    const shopSignTex = createSaigonShopSignTexture();
+    const sharedWallMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: facadeTex.diffuse,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: facadeTex.emissive,
+      emissiveIntensity: 0.0,
+      roughness: 0.72,
+      metalness: 0.18,
+    });
+    const sharedRoofMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.84,
+      metalness: 0.14,
+    });
+    const sharedRoadsMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.86,
+      metalness: 0.06,
+      side: THREE.DoubleSide,
+    });
+    const shopSignMat = new THREE.MeshStandardMaterial({
+      map: shopSignTex,
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: shopSignTex,
+      emissiveIntensity: 0.25,
+      roughness: 0.35,
+    });
+
+    const buildingWallMat: THREE.MeshStandardMaterial = sharedWallMat;
+    const roadsMat: THREE.MeshStandardMaterial = sharedRoadsMat;
+    let lampBulbMat: THREE.MeshStandardMaterial | null = null;
     let colliderGrid: BuildingColliderGrid | null = null;
 
+    // Phase 11: Live 256m x 256m Spatial Chunk Streamer + GPU LRU Evictor (V2 8-district TP.HCM!)
+    const streamedChunks = new Map<
+      string,
+      { cx: number; cz: number; bldgGroup: THREE.Group; roadGroup: THREE.Group; natureGroup: THREE.Group }
+    >();
+    const pendingChunkKeys = new Set<string>();
+    const availableChunkSet = new Set<string>();
+    let disposed = false;
+
     if (sceneData) {
+      if (sceneData.available_chunks) {
+        for (const [cx, cz] of sceneData.available_chunks) {
+          availableChunkSet.add(`${cx}_${cz}`);
+        }
+      }
       colliderGrid = new BuildingColliderGrid(sceneData.buildings);
       // Place player cleanly on a verified road centerline near Ben Thanh Market!
       const safeSpawn = findSafeRoadSpawn(sceneData.roads, colliderGrid);
@@ -996,22 +1254,152 @@ export default function SaigonViewport3D({
         natureGroup.add(buildInstancedTreesGroup(sceneData.trees));
       }
 
-      const builtRoads = buildFastRoadsMesh(sceneData.roads);
+      const builtRoads = buildFastRoadsMesh(sceneData.roads, sharedRoadsMat);
       if (builtRoads) {
         roadsGroup.add(builtRoads.mesh);
-        roadsMat = builtRoads.mat;
       }
 
-      const builtBldgs = buildFastSaigonBuildings(sceneData.buildings, sceneData.landmarks, facadeTex);
+      // Saigon Street Realism: Zebra Crosswalks + Night-Glowing Boulevard Streetlamps!
+      const realism = buildSaigonStreetRealismGroup(sceneData.roads, sceneData.traffic_signals || []);
+      roadsGroup.add(realism.group);
+      lampBulbMat = realism.lampBulbMat;
+
+      // HLOD Distant Skyline Towers (permanent across all 8 districts!)
+      const builtBldgs = buildFastSaigonBuildings(
+        sceneData.buildings,
+        sceneData.landmarks,
+        facadeTex,
+        sharedWallMat,
+        sharedRoofMat
+      );
       if (builtBldgs) {
         buildingsGroup.add(builtBldgs.wallsMesh, builtBldgs.roofsMesh);
-        buildingWallMat = builtBldgs.wallMat;
       }
 
       for (const lm of sceneData.landmarks) {
         buildingsGroup.add(buildHeroLandmarkGroup(lm));
       }
     }
+
+    const disposeGroupGeometries = (g: THREE.Group) => {
+      g.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          (obj as THREE.Mesh).geometry.dispose();
+        }
+      });
+    };
+
+    let lastStreamCenter = "";
+    const updateChunkStreaming = (worldX: number, worldZ: number) => {
+      if (!sceneData?.streaming_enabled || availableChunkSet.size === 0 || disposed) return;
+      const cx0 = Math.floor(worldX / 256);
+      const cz0 = Math.floor(worldZ / 256);
+      const centerKey = `${cx0}_${cz0}`;
+      if (centerKey === lastStreamCenter) return;
+      lastStreamCenter = centerKey;
+
+      const LOAD_RADIUS = 5; // 2.8km x 2.8km high-detail ring around player/camera
+      const EVICT_RADIUS = 8; // LRU GPU disposal beyond 4.3km
+
+      // 1. Evict distant chunks & free GPU buffers
+      let evicted = false;
+      for (const [key, entry] of streamedChunks.entries()) {
+        if (Math.max(Math.abs(entry.cx - cx0), Math.abs(entry.cz - cz0)) > EVICT_RADIUS) {
+          buildingsGroup.remove(entry.bldgGroup);
+          roadsGroup.remove(entry.roadGroup);
+          natureGroup.remove(entry.natureGroup);
+          disposeGroupGeometries(entry.bldgGroup);
+          disposeGroupGeometries(entry.roadGroup);
+          disposeGroupGeometries(entry.natureGroup);
+          streamedChunks.delete(key);
+          evicted = true;
+        }
+      }
+
+      // 2. Collect missing nearby chunks sorted by distance from player/camera
+      const missing: { key: string; dist: number }[] = [];
+      for (let dx = -LOAD_RADIUS; dx <= LOAD_RADIUS; dx++) {
+        for (let dz = -LOAD_RADIUS; dz <= LOAD_RADIUS; dz++) {
+          const key = `${cx0 + dx}_${cz0 + dz}`;
+          if (
+            availableChunkSet.has(key) &&
+            !streamedChunks.has(key) &&
+            !pendingChunkKeys.has(key)
+          ) {
+            missing.push({ key, dist: dx * dx + dz * dz });
+          }
+        }
+      }
+      missing.sort((a, b) => a.dist - b.dist);
+
+      if (evicted && missing.length === 0) {
+        onStreamStatsRef.current?.({
+          loaded: streamedChunks.size,
+          total: availableChunkSet.size,
+        });
+      }
+
+      // Fetch in clean batches of 24 chunks from Rust spatial RAM arena
+      for (let i = 0; i < missing.length; i += 24) {
+        const batch = missing.slice(i, i + 24).map((m) => m.key);
+        for (const k of batch) pendingChunkKeys.add(k);
+        fetch(`${apiBase}/api/chunks?keys=${encodeURIComponent(batch.join(","))}`)
+          .then((res) => (res.ok ? res.json() : null))
+          .then((json: { chunks?: WebChunkPayloadDto[] } | null) => {
+            if (disposed || !json?.chunks) return;
+            for (const ch of json.chunks) {
+              const key = `${ch.cx}_${ch.cz}`;
+              pendingChunkKeys.delete(key);
+              if (streamedChunks.has(key)) continue;
+
+              const bldgGroup = new THREE.Group();
+              const roadGroup = new THREE.Group();
+              const natGroup = new THREE.Group();
+
+              if (ch.buildings.length > 0) {
+                colliderGrid?.addBuildings(ch.buildings);
+                const built = buildFastSaigonBuildings(
+                  ch.buildings,
+                  sceneData.landmarks,
+                  facadeTex,
+                  sharedWallMat,
+                  sharedRoofMat
+                );
+                if (built) bldgGroup.add(built.wallsMesh, built.roofsMesh);
+                const signs = buildChunkShopSignsMesh(ch.buildings, shopSignMat);
+                if (signs) bldgGroup.add(signs);
+              }
+              if (ch.alleys.length > 0) {
+                const alleys = buildFastRoadsMesh(ch.alleys, sharedRoadsMat);
+                if (alleys) roadGroup.add(alleys.mesh);
+              }
+              if (ch.trees.length > 0) {
+                natGroup.add(buildInstancedTreesGroup(ch.trees));
+              }
+
+              buildingsGroup.add(bldgGroup);
+              roadsGroup.add(roadGroup);
+              natureGroup.add(natGroup);
+              streamedChunks.set(key, {
+                cx: ch.cx,
+                cz: ch.cz,
+                bldgGroup,
+                roadGroup,
+                natureGroup: natGroup,
+              });
+            }
+            onStreamStatsRef.current?.({
+              loaded: streamedChunks.size,
+              total: availableChunkSet.size,
+            });
+          })
+          .catch(() => {
+            for (const k of batch) pendingChunkKeys.delete(k);
+          });
+      }
+    };
+    // Immediately stream Ben Thanh District 1 core chunks on mount!
+    updateChunkStreaming(0, 0);
 
     // Phase 5: 3D Saigon Tropical Rain Streak System (3,500 falling rain lines in 1 draw call!)
     const RAIN_COUNT = 3500;
@@ -1054,6 +1442,38 @@ export default function SaigonViewport3D({
     carGarage.setActiveCar(vehicleIdRef.current);
     carGarageRef.current = carGarage;
     scene.add(carGarage.root);
+
+    // Phase 10: GTA-Style 3D Glowing Mission Checkpoint Corona & Sky Light Beam!
+    const missionBeacon = new THREE.Group();
+    const beaconRingMat = new THREE.MeshBasicMaterial({
+      color: 0xfacc15,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.85,
+    });
+    const beaconRing = new THREE.Mesh(new THREE.RingGeometry(4.2, 5.8, 32), beaconRingMat);
+    beaconRing.rotation.x = -Math.PI / 2;
+    beaconRing.position.y = 0.7;
+    const beaconBeamMat = new THREE.MeshBasicMaterial({
+      color: 0xfacc15,
+      transparent: true,
+      opacity: 0.24,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const beaconBeam = new THREE.Mesh(
+      new THREE.CylinderGeometry(3.8, 4.6, 180, 20, 1, true),
+      beaconBeamMat
+    );
+    beaconBeam.position.y = 90.5;
+    const beaconDiamond = new THREE.Mesh(
+      new THREE.OctahedronGeometry(2.4, 0),
+      new THREE.MeshBasicMaterial({ color: 0xfef08a })
+    );
+    beaconDiamond.position.y = 8.5;
+    missionBeacon.add(beaconRing, beaconBeam, beaconDiamond);
+    missionBeacon.visible = false;
+    scene.add(missionBeacon);
 
     // Phase 4/8: Real OSM Traffic Signals (Instanced Poles + Glowing Green / Yellow / Red Orbs)
     const MAX_SIGNALS = 1500;
@@ -1359,6 +1779,8 @@ export default function SaigonViewport3D({
     let lastRedLightViolationMs = 0;
     let lastSpeedViolationMs = 0;
     let lastViolatedNodeId = -1;
+    let lastWaypointHitMs = 0;
+    let lastNearbyKey = "";
     const dummy = new THREE.Object3D();
     const fwd = new THREE.Vector3();
     const right = new THREE.Vector3();
@@ -1634,8 +2056,55 @@ export default function SaigonViewport3D({
               });
             }
           }
+
+          // Phase 10: Check Active Mission Checkpoint Completion (< 24m)
+          const wp = missionWaypointRef.current;
+          if (wp && now - lastWaypointHitMs > 1800) {
+            const distWp = Math.hypot(wp.x - ps.x, wp.z - ps.z);
+            if (distWp < 24) {
+              lastWaypointHitMs = now;
+              onReachWaypointRef.current();
+            }
+          }
+
+          // Phase 10: Detect Nearest Saigon Sidewalk Stall (<= 16m) or Vietnamese NPC (<= 10m) for [E] Interaction!
+          let best: NearbyInteractable | null = null;
+          const liveStalls = stallsRef.current;
+          for (let si = 0; si < liveStalls.length; si++) {
+            const st = liveStalls[si];
+            const d = Math.hypot(st.x - ps.x, st.z - ps.z);
+            if (d <= 16 && (!best || d < best.distM)) {
+              best = { kind: "stall", id: st.id, x: st.x, z: st.z, distM: d, stallKind: st.shift };
+            }
+          }
+          if (!best) {
+            const livePeds = pedestriansRef.current;
+            for (let pi = 0; pi < livePeds.length; pi++) {
+              const pd = livePeds[pi];
+              const d = Math.hypot(pd.x - ps.x, pd.z - ps.z);
+              if (d <= 10.5 && (!best || d < best.distM)) {
+                best = {
+                  kind: "npc",
+                  id: pd.id,
+                  x: pd.x,
+                  z: pd.z,
+                  distM: d,
+                  archetype: pd.archetype ?? pd.id % 6,
+                };
+              }
+            }
+          }
+          const nextKey = best ? `${best.kind}:${best.id}` : "";
+          if (nextKey !== lastNearbyKey) {
+            lastNearbyKey = nextKey;
+            onNearbyRef.current(best);
+          }
         }
       } else {
+        if (lastNearbyKey !== "") {
+          lastNearbyKey = "";
+          onNearbyRef.current(null);
+        }
         playerAvatar.root.visible = false;
         playerAvatar.headlight.intensity = 0;
         carGarage.root.visible = false;
@@ -1676,6 +2145,21 @@ export default function SaigonViewport3D({
         controls.update();
       }
 
+      // === PHASE 10: ANIMATE 3D MISSION CHECKPOINT BEACON ===
+      const activeWp = missionWaypointRef.current;
+      if (activeWp) {
+        missionBeacon.visible = true;
+        missionBeacon.position.set(activeWp.x, 0, activeWp.z);
+        beaconRingMat.color.set(activeWp.color);
+        beaconBeamMat.color.set(activeWp.color);
+        const pulse = 1 + Math.sin(now * 0.005) * 0.14;
+        beaconRing.scale.set(pulse, pulse, 1);
+        beaconDiamond.rotation.y = now * 0.0022;
+        beaconDiamond.position.y = 8.5 + Math.sin(now * 0.004) * 1.4;
+      } else {
+        missionBeacon.visible = false;
+      }
+
       // === PHASE 5: TROPICAL 24H SKY, WET ASPHALT & 3D MONSOON RAIN ===
       sunLight.position.set(Math.cos(sunAngle) * 1400, Math.max(100, sunElev * 1500), 420);
 
@@ -1706,14 +2190,23 @@ export default function SaigonViewport3D({
       groundMat.roughness = 0.92 - wetness * 0.45;
 
       if (roadsMat) {
-        // Mirror-wet Saigon rain asphalt reflections!
+        // Mirror-wet Saigon rain asphalt reflections across base + all streamed chunks!
         roadsMat.roughness = 0.86 - wetness * 0.74;
         roadsMat.metalness = 0.06 + wetness * 0.52;
       }
-      if (buildingWallMat) {
-        buildingWallMat.emissiveIntensity = Math.max(nightFactor * 1.6, rain * 0.45);
+      buildingWallMat.emissiveIntensity = Math.max(nightFactor * 1.6, rain * 0.45);
+      shopSignMat.emissiveIntensity = 0.28 + nightFactor * 1.35 + rain * 0.35;
+      if (lampBulbMat) {
+        lampBulbMat.emissiveIntensity = nightFactor * 2.2 + rain * 0.4;
       }
       carLightsMesh.visible = true;
+
+      // Phase 11: Update 256m Spatial Chunk Streamer around active player or observer focus
+      if (mode !== "observer") {
+        updateChunkStreaming(playerStateRef.current.x, playerStateRef.current.z);
+      } else {
+        updateChunkStreaming(controls.target.x, controls.target.z);
+      }
 
       // Animate 3D rain streaks around active camera
       if (rain > 0.04) {
@@ -2017,6 +2510,7 @@ export default function SaigonViewport3D({
     animId = requestAnimationFrame(animate);
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(animId);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
@@ -2029,11 +2523,13 @@ export default function SaigonViewport3D({
       renderer.domElement.removeEventListener("contextmenu", onContextMenu);
       facadeTex.diffuse.dispose();
       facadeTex.emissive.dispose();
+      shopSignTex.dispose();
       playerRigRef.current = null;
       controls.dispose();
       renderer.dispose();
     };
   }, [
+    apiBase,
     sceneData,
     vehiclesRef,
     signalsRef,

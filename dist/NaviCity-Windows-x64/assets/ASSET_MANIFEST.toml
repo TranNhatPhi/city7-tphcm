@@ -1,0 +1,53 @@
+# NAVICITY — ASSET & LICENSE COMPLIANCE MANIFEST
+# Audited per docs/VIETNAM_LEGAL_COMPLIANCE.md & OpenStreetMap ODbL 1.0
+
+[project]
+name = "NaviCity — TP.HCM 3D Open-World & Urban Digital Twin"
+version = "0.1.0"
+age_rating_vn = "12+"
+compliance_policy = "docs/VIETNAM_LEGAL_COMPLIANCE.md"
+last_audited = "2026-12-15"
+
+[[datasets]]
+id = "osm-vietnam-pbf"
+name = "OpenStreetMap Vietnam Extract (Geofabrik)"
+path = "data/raw/vietnam-latest.osm.pbf"
+derived_outputs = ["data/compiled/v1a/", "data/compiled/v1b/", "data/compiled/v2/"]
+license = "ODbL-1.0"
+attribution = "Map data © OpenStreetMap contributors, available under the Open Database License (ODbL 1.0)."
+displayed_in_ui = true
+attribution_file = "data/compiled/v2/ATTRIBUTION.txt"
+
+[[artwork]]
+id = "protagonist-portraits"
+files = [
+  "apps/navicity-web/public/characters/minh.jpg",
+  "apps/navicity-web/public/characters/khang.jpg",
+  "apps/navicity-web/public/characters/long.jpg",
+  "apps/navicity-web/public/characters/saigon_npcs.jpg",
+]
+origin = "Original project artwork generated specifically for NaviCity (non-violent civilian characters)"
+license = "Project Proprietary / MIT-Apache-2.0 Workspace"
+trademark_clear = true
+
+[[procedural_3d]]
+id = "anatomical-human-rig"
+source = "apps/navicity-web/src/components/SaigonCharacterRig.ts"
+origin = "100% procedural Three.js geometry & CanvasTexture PBR maps"
+license = "MIT OR Apache-2.0"
+notes = "Includes mandatory Vietnamese 3/4 safety helmet when operating motorbikes (Luật TTATGTĐB 2024)."
+
+[[procedural_3d]]
+id = "saigon-vehicle-garage"
+source = "apps/navicity-web/src/components/SaigonVehicleGarage.ts"
+origin = "100% procedural fictional Three.js vehicles"
+license = "MIT OR Apache-2.0"
+trademark_clear = true
+notes = "Uses fictional names (Saigon Turismo R, Saigon Lux GT, Tuần Tra Mô Phỏng, Xe Máy Sài Gòn 150) and NV- simulation license plates; zero unauthorized commercial trademarks or official force insignia."
+
+[[procedural_audio]]
+id = "saigon-webaudio-synth"
+source = "apps/navicity-web/src/components/SaigonAudioEngine.ts"
+origin = "100% procedural WebAudio API synthesis (engine pitch, rain noise, horn, chimes)"
+license = "MIT OR Apache-2.0"
+third_party_samples = false

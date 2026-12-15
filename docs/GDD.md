@@ -76,3 +76,12 @@ NaviCity được thiết kế với **hai vai trò cộng sinh trên cùng mộ
 Vì tầng `Layer 1 (Headless Platform)` tách rời hoàn toàn khỏi `navicity-game`:
 - **Mô phỏng Kịch bản Giao thông:** Thử nghiệm phân luồng 1 chiều, điều chỉnh chu kỳ đèn tín hiệu tại Hàng Xanh, hoặc đánh giá tác động khi đóng một cây cầu.
 - **Quy hoạch & Ngập nước Đô thị:** Kết hợp mô hình DEM chiều cao thực (`0.5m – 10m`) với lượng mưa lớn + triều cường sông Sài Gòn để mô phỏng ngập cục bộ và sự dịch chuyển lộ trình của người dân.
+
+---
+
+## 6. Tuân thủ Pháp luật Việt Nam & Đạo đức Nội dung (12+ Lành mạnh)
+
+Toàn bộ cơ chế gameplay, phương tiện, nhân vật và bản đồ của **NaviCity** tuân thủ nghiêm [VIETNAM_LEGAL_COMPLIANCE.md](VIETNAM_LEGAL_COMPLIANCE.md):
+- **Nghị định 147/2024/NĐ-CP:** Phân loại độ tuổi **`12+`** hiển thị liên tục, khuyến cáo sức khỏe **`180 phút/ngày`** (nhắc mỗi 30 phút); tuyệt đối không vũ khí, bạo lực, máu me hay cờ bạc.
+- **Luật TTATGTĐB 2024 & Nghị định 168/2024/NĐ-CP:** Tự động đội **mũ bảo hiểm** khi lái xe máy, hệ thống **12 điểm GPLX**, cảnh báo vượt đèn đỏ và tốc độ nội đô `60 km/h` kèm thưởng An toàn Giao thông.
+- **Sở hữu trí tuệ & Đo đạc Bản đồ:** Dùng tên xe hư cấu & biển số mô phỏng **`NV-`**, không giả mạo phù hiệu công vụ thật, tôn trọng chủ quyền lãnh thổ Việt Nam và ghi công **`© OpenStreetMap contributors (ODbL)`**.

@@ -1,0 +1,2 @@
+Map data © OpenStreetMap contributors, available under the Open Database License (ODbL 1.0).
+Compiled by NaviCity Geo-Pipeline (WGS84 -> UTM Zone 48N, Saigon Datum: Chợ Bến Thành).
