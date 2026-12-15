@@ -1,0 +1,8 @@
+[build]
+# Optimized for Intel Xeon E5-2699 v3 (18C/36T) + 128 GB RAM
+jobs = 32
+
+[target.x86_64-pc-windows-msvc]
+# Enable fast parallel linking if LLVM lld-link is installed:
+# linker = "lld-link.exe"
+rustflags = ["-C", "target-feature=+avx2,+fma"]

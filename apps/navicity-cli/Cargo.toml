@@ -1,0 +1,12 @@
+[package]
+name = "navicity-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+navicity-core = { workspace = true }
+navicity-geo-pipeline = { workspace = true }
+tracing-subscriber = { workspace = true }

@@ -1,0 +1,31 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Geospatial & compiled binary data (large files managed outside Git)
+/data/raw/*
+!/data/raw/.gitkeep
+/data/intermediate/*
+!/data/intermediate/.gitkeep
+/data/compiled/*
+!/data/compiled/.gitkeep
+
+# Large binary media & temporary exports
+*.osm.pbf
+*.tif
+*.tiff
+*.ncchunk
+*.ncgraph
+*.ncpak
+
+# OS / IDE / Editor files
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*.log

@@ -1,0 +1,10 @@
+[package]
+name = "navicity-game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bevy = { workspace = true }
+navicity-core = { workspace = true }
+navicity-world = { workspace = true }
