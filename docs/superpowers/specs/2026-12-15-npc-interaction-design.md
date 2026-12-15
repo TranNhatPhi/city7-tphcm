@@ -29,7 +29,8 @@ Khi đi bộ hoặc lái xe trong game, người chơi thấy NPC "chết": khô
 - Xe người chơi lao tới gần với tốc độ cao: NPC nhảy né sang bên và la lên (bong bóng thoại).
 - Bấm còi `H` gần: người phía trước quay lại nhìn rồi tránh sang bên.
 - Va chạm: NPC ngã. Người xung quanh dừng lại, quay về phía vụ việc và bàn tán (bong bóng thoại), sau đó NPC đứng dậy đi tiếp.
-- Vượt đèn đỏ ngay trước CSGT đứng ở ngã tư có đèn: CSGT thổi còi (âm thanh + bong bóng). Phần phạt tiền dùng lại luồng `onTrafficViolation` đang có.
+- Vượt đèn đỏ ngay trước NPC **"Tuần tra Giao thông (Mô phỏng)"** đứng ở ngã tư có đèn: người tuần tra thổi còi (âm thanh + bong bóng). Phần phạt tiền dùng lại luồng `onTrafficViolation` đang có. Đồng phục hư cấu, không mô phỏng đồng phục hay phù hiệu CSGT thật (`docs/VIETNAM_LEGAL_COMPLIANCE.md` mục 3.2).
+- Va chạm người đi bộ được ghi nhận là một lỗi giao thông (trừ điểm GPLX, phạt mô phỏng) để giữ tinh thần giáo dục, không khuyến khích hành vi nguy hiểm.
 
 **G4. NPC với xe.**
 - Người đi bộ băng qua đường tại ngã tư có đèn khi đèn của nút đó đang đỏ. Lúc đó xe trên mọi hướng vào nút đều dừng, nên "xe dừng cho người qua" xảy ra tự nhiên.
@@ -47,9 +48,10 @@ Khi đi bộ hoặc lái xe trong game, người chơi thấy NPC "chết": khô
 ## 5. Điều cấm (làm xong mà vi phạm thì coi như hỏng)
 
 - Không để FPS tụt: phần đám đông và phản ứng phải nằm trong ngân sách `docs/PERFORMANCE_BUDGET.md` (NPC + traffic ≤ 2,5 ms/khung, sàn ≥ 55 FPS). Mỗi khung không được duyệt mọi cặp NPC (O(n²)), phải dùng lưới không gian.
-- NPC không được đứng giữa lòng đường xe chạy, trừ lúc băng qua ở ngã tư khi đèn đỏ.
+- NPC không được đứng lại giữa lòng đường xe chạy, trừ lúc băng qua ở ngã tư khi đèn đỏ. Đi ngang lòng đường cắt ngang dọc theo vạch vỉa hè thì được.
 - Hội thoại và bong bóng thoại phải lịch sự. Không nói tục, không xúc phạm (xem `docs/VIETNAM_LEGAL_COMPLIANCE.md`). Khi bị va chạm, NPC phàn nàn kiểu "Ê chạy từ từ thôi!", không chửi bậy.
 - Không được làm hỏng tương tác `[E]` đang có với NPC và quán.
+- Không bạo lực, không máu (`docs/VIETNAM_LEGAL_COMPLIANCE.md`). NPC ngã rồi tự đứng dậy.
 
 ## 6. Hướng tiếp cận
 
@@ -66,7 +68,7 @@ Khi đi bộ hoặc lái xe trong game, người chơi thấy NPC "chết": khô
 - **Logic tách khỏi Three.js.** Mô phỏng đám đông (sinh/hủy, di chuyển trên vỉa hè, nhóm, trò chuyện, quán, né, ngã, băng qua đường, CSGT) là TypeScript thuần trong module riêng (ví dụ `src/crowd/`), nhận đầu vào là vị trí/tốc độ người chơi, sự kiện còi/va chạm, đèn, xe, quán, và xuất ra danh sách NPC kèm tư thế. Nhờ vậy có thể viết test cho logic mà không cần WebGL.
 - **Test:** web hiện chưa có test runner, nên thêm `vitest` (dev dependency) để chạy test cho module logic.
 - **Hiển thị:** tái dùng các `InstancedMesh` NPC đang có trong `SaigonViewport3D.tsx`, thêm tư thế qua ma trận (ngồi = hạ thấp + gập, ngã = xoay nằm, quay đầu = yaw). Bong bóng thoại dùng sprite/canvas hoặc lớp HTML, giới hạn số bong bóng hiển thị cùng lúc.
-- **Dữ liệu vỉa hè:** sinh từ polyline `roads` có sẵn trong scene: lệch sang hai bên theo `width_m`, bỏ C0 khi đi dọc, đi giữa hẻm với C3/C4. Lưới không gian dựng một lần khi nạp scene hoặc chunk.
+- **Dữ liệu vỉa hè:** sinh từ polyline `roads` có sẵn trong scene: lệch sang hai bên theo `width_m` cho C0/C1/C2 (kể cả đại lộ C0 như Lê Lợi), đi giữa hẻm với C3/C4. Lưới không gian dựng một lần khi nạp scene hoặc chunk.
 - **Âm thanh:** thêm vào `SaigonAudioEngine` (đang tổng hợp âm thanh thủ tục, không dùng file) tiếng còi CSGT, tiếng la ngắn và còi xe máy khi kẹt.
 - **Vùng ẩn NPC server:** NPC server nằm trong bán kính vùng đám đông cục bộ thì không vẽ.
 
@@ -81,6 +83,6 @@ Khi đi bộ hoặc lái xe trong game, người chơi thấy NPC "chết": khô
 - Đứng yên ở một vỉa hè Q1 vào 8h sáng: trong khung nhìn thấy ≥ 30 người đi bộ, có nhóm, có người dừng trò chuyện, có khách ngồi quán.
 - Lái xe máy lao vào đám đông: NPC né. Đâm trúng: NPC ngã và người xung quanh phản ứng.
 - Bấm `H` sau lưng người đi bộ: họ quay lại và tránh.
-- Vượt đèn đỏ trước CSGT: nghe còi thổi, thấy bong bóng thoại, bị phạt.
+- Vượt đèn đỏ trước người tuần tra: nghe còi thổi, thấy bong bóng thoại, bị phạt.
 - Ngã tư có đèn: người đi bộ băng qua khi đèn đỏ.
 - FPS trong các cảnh trên vẫn ≥ 55 trên máy workstation. Test logic đám đông chạy qua.
