@@ -254,7 +254,7 @@ export default function DigitalTwinShell() {
 
   // GTA 5 hotkeys: ESC closes modals / exits to Observer, F enters/exits vehicle, V cycles Garage, E interacts!
   useEffect(() => {
-    const vehicleOrder: VehicleId[] = ["motorbike", "supercar", "vinfast", "police"];
+    const vehicleOrder: VehicleId[] = ["motorbike", "supercar", "sedan", "police"];
     const onHotkey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key === "Escape") {
@@ -632,13 +632,15 @@ export default function DigitalTwinShell() {
     if (loaded.character_id === "minh" || loaded.character_id === "khang" || loaded.character_id === "long") {
       setCharacterId(loaded.character_id);
     }
+    // Older saves stored the sedan under its legacy id "vinfast".
+    const savedVehicleId = loaded.vehicle_id === "vinfast" ? "sedan" : loaded.vehicle_id;
     if (
-      loaded.vehicle_id === "motorbike" ||
-      loaded.vehicle_id === "supercar" ||
-      loaded.vehicle_id === "vinfast" ||
-      loaded.vehicle_id === "police"
+      savedVehicleId === "motorbike" ||
+      savedVehicleId === "supercar" ||
+      savedVehicleId === "sedan" ||
+      savedVehicleId === "police"
     ) {
-      setVehicleId(loaded.vehicle_id);
+      setVehicleId(savedVehicleId);
     }
     setMoneyVnd(loaded.money_vnd);
     setLicensePoints(loaded.license_points);
@@ -836,11 +838,11 @@ export default function DigitalTwinShell() {
                   onClick={(e) => {
                     e.currentTarget.blur();
                     setClosureToolActive(false);
-                    setVehicleId("vinfast");
+                    setVehicleId("sedan");
                     setControlMode("vehicle");
                   }}
                   className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold transition ${
-                    controlMode === "vehicle" && vehicleId === "vinfast"
+                    controlMode === "vehicle" && vehicleId === "sedan"
                       ? "bg-red-600 text-white"
                       : "text-slate-300 hover:text-white"
                   }`}

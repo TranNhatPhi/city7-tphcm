@@ -16,7 +16,7 @@ export type BuildingArchetype =
 
 export type WeatherMode = "auto" | "clear" | "rain" | "monsoon";
 export type ControlMode = "observer" | "vehicle" | "walk";
-export type VehicleId = "motorbike" | "supercar" | "vinfast" | "police";
+export type VehicleId = "motorbike" | "supercar" | "sedan" | "police";
 
 export interface ThreadPoolPlan {
   profile: "Workstation128G" | "Consumer16G" | "WebWasm";

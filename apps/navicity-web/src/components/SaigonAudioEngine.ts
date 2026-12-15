@@ -144,7 +144,7 @@ export class SaigonAudioEngine {
       baseFreq = 62;
       maxFreq = 310;
       targetVol = 0.22;
-    } else if (vehicleId === "vinfast") {
+    } else if (vehicleId === "sedan") {
       baseFreq = 48;
       maxFreq = 165;
       targetVol = 0.13;

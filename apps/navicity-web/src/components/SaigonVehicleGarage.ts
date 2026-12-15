@@ -1,6 +1,6 @@
 import * as THREE from "three";
 
-export type VehicleId = "motorbike" | "supercar" | "vinfast" | "police";
+export type VehicleId = "motorbike" | "supercar" | "sedan" | "police";
 
 export interface VehicleSpec {
   id: VehicleId;
@@ -51,8 +51,8 @@ export const SAIGON_VEHICLE_SPECS: Record<VehicleId, VehicleSpec> = {
     camUp: 3.15,
     camLookAhead: 15.0,
   },
-  vinfast: {
-    id: "vinfast",
+  sedan: {
+    id: "sedan",
     name: "Saigon Lux GT",
     shortName: "Saigon GT",
     plate: "NV-51K 688.88",
@@ -359,13 +359,13 @@ function buildSupercar(): CarInstance {
 }
 
 /**
- * 2. Vietnamese Executive Sport Sedan ("VinFast VF-Lux GT") with iconic front & rear V-wing LEDs!
+ * 2. Vietnamese Executive Sport Sedan ("Saigon Lux GT") with front & rear LED lightbars
  */
-function buildVinFastSedan(): CarInstance {
+function buildSedan(): CarInstance {
   const group = new THREE.Group();
 
   const bodyMat = new THREE.MeshStandardMaterial({
-    color: 0xa81824, // Glossy metallic Crimson Red (iconic VinFast Lux / VF red!)
+    color: 0xa81824, // Glossy metallic Crimson Red
     roughness: 0.18,
     metalness: 0.72,
   });
@@ -419,7 +419,7 @@ function buildVinFastSedan(): CarInstance {
   grille.position.set(0, 0.56, 2.38);
   group.add(grille);
 
-  // ICONIC VINFAST GLOWING WHITE V-WING FRONT LIGHTBAR!
+  // Glowing white front LED lightbar
   const frontVLeft = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.055, 0.07), frontVMat);
   frontVLeft.position.set(-0.44, 0.74, 2.41);
   frontVLeft.rotation.z = -0.22;
@@ -430,7 +430,7 @@ function buildVinFastSedan(): CarInstance {
   frontEmblem.position.set(0, 0.64, 2.42);
   group.add(frontVLeft, frontVRight, frontEmblem);
 
-  // ICONIC VINFAST GLOWING RED V-WING REAR TAILLIGHT BAR!
+  // Glowing red rear taillight bar
   const rearVLeft = new THREE.Mesh(new THREE.BoxGeometry(0.94, 0.07, 0.08), rearVMat);
   rearVLeft.position.set(-0.45, 0.78, -2.4);
   rearVLeft.rotation.z = 0.16;
@@ -630,21 +630,21 @@ function buildPoliceInterceptor(): CarInstance {
 }
 
 /**
- * Creates the multi-car GTA 5 Saigon Garage rig (Turismo R Supercar, VinFast VF-Lux GT, CSGT Interceptor).
+ * Creates the multi-car GTA 5 Saigon Garage rig (Turismo R Supercar, Saigon Lux GT Sedan, CSGT Interceptor).
  * Zero allocations during runtime; switching vehicles is instant!
  */
 export function createSaigonCarGarageRig(): SaigonCarRig {
   const root = new THREE.Group();
 
-  const cars: Record<"supercar" | "vinfast" | "police", CarInstance> = {
+  const cars: Record<"supercar" | "sedan" | "police", CarInstance> = {
     supercar: buildSupercar(),
-    vinfast: buildVinFastSedan(),
+    sedan: buildSedan(),
     police: buildPoliceInterceptor(),
   };
 
-  root.add(cars.supercar.group, cars.vinfast.group, cars.police.group);
+  root.add(cars.supercar.group, cars.sedan.group, cars.police.group);
   cars.supercar.group.visible = false;
-  cars.vinfast.group.visible = false;
+  cars.sedan.group.visible = false;
   cars.police.group.visible = false;
 
   const headlight = new THREE.PointLight(0xfffbeb, 0, 48, 1.5);
@@ -653,7 +653,7 @@ export function createSaigonCarGarageRig(): SaigonCarRig {
 
   const setActiveCar = (vehicleId: VehicleId) => {
     cars.supercar.group.visible = vehicleId === "supercar";
-    cars.vinfast.group.visible = vehicleId === "vinfast";
+    cars.sedan.group.visible = vehicleId === "sedan";
     cars.police.group.visible = vehicleId === "police";
   };
 

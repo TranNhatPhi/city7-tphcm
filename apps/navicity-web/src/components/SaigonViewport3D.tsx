@@ -1431,7 +1431,7 @@ export default function SaigonViewport3D({
     rainLines.frustumCulled = false;
     scene.add(rainLines);
 
-    // Phase 6: Articulated GTA 5-Style 3D Saigon Protagonist + Motorbike & Supercar/VinFast/CSGT Garage
+    // Phase 6: Articulated GTA 5-Style 3D Saigon Protagonist + Motorbike & Supercar/Sedan/CSGT Garage
     const playerAvatar = createSaigonPlayerRig(characterIdRef.current);
     playerAvatar.root.visible = false;
     playerRigRef.current = playerAvatar;
@@ -2260,7 +2260,7 @@ export default function SaigonViewport3D({
         0xf8fafc, // Pearl White (common Saigon SUV/sedan)
         0x00b4a6, // Xanh SM EV Taxi Teal!
         0x1e293b, // Executive Graphite
-        0xb91c1c, // VinFast Crimson Red
+        0xb91c1c, // Crimson Red
         0x1d4ed8, // Metallic Cobalt Sport
         0xd4d4d8, // Silver Sedan
         0xf59e0b, // Saigon Gold / Sport Coupe
