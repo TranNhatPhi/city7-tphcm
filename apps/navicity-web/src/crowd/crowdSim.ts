@@ -170,6 +170,7 @@ export class CrowdSim {
         npc.x += (dx / d) * stepLen;
         npc.z += (dz / d) * stepLen;
         npc.yaw = Math.atan2(dx, dz);
+        npc.headYaw = npc.yaw;
       }
       return;
     }
@@ -227,6 +228,7 @@ export class CrowdSim {
     npc.x = s.x - s.dirZ * npc.lateral;
     npc.z = s.z + s.dirX * npc.lateral;
     npc.yaw = Math.atan2(s.dirX * npc.dir, s.dirZ * npc.dir);
+    npc.headYaw = npc.yaw;
   }
 }
 

@@ -14,11 +14,13 @@ interface SaigonMinimapProps {
   vehiclesRef: React.MutableRefObject<VehicleAgentDto[]>;
   stallsRef: React.MutableRefObject<SidewalkStallDto[]>;
   waypoint: { x: number; z: number; label: string; color: string } | null;
+  routePoints?: [number, number][] | null;
+  routeDistanceM?: number | null;
 }
 
 /**
  * GTA 5-style live GPS Minimap Radar anchored to player position (heading-up / north-up clean radar).
- * Draws real projected OSM Saigon roads, rivers, nearby traffic, sidewalk stalls & glowing GPS mission route!
+ * Draws real projected OSM Saigon roads, rivers, nearby traffic, sidewalk stalls & glowing A* Turn-by-Turn GPS route!
  */
 export default function SaigonMinimap({
   sceneData,
@@ -26,12 +28,16 @@ export default function SaigonMinimap({
   vehiclesRef,
   stallsRef,
   waypoint,
+  routePoints = null,
+  routeDistanceM = null,
 }: SaigonMinimapProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const playerRef = useRef(playerHud);
   playerRef.current = playerHud;
   const waypointRef = useRef(waypoint);
   waypointRef.current = waypoint;
+  const routePointsRef = useRef(routePoints);
+  routePointsRef.current = routePoints;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -166,8 +172,9 @@ export default function SaigonMinimap({
         ctx.fillRect(vx - 1, vy - 1, 2, 2);
       }
 
-      // 6. Active GPS Mission Route Line + Pulsing Target Beacon
+      // 6. Active GTA V A* Turn-by-Turn Purple GPS Route + Pulsing Target Beacon
       const wp = waypointRef.current;
+      const routePts = routePointsRef.current;
       if (wp) {
         const rawX = toMapX(wp.x);
         const rawY = toMapY(wp.z);
@@ -180,13 +187,37 @@ export default function SaigonMinimap({
         const drawY = distPx > maxR ? cy + (dy / distPx) * maxR : rawY;
 
         ctx.save();
-        ctx.strokeStyle = wp.color;
-        ctx.lineWidth = 2.2;
-        ctx.setLineDash([5, 4]);
-        ctx.beginPath();
-        ctx.moveTo(cx, cy);
-        ctx.lineTo(drawX, drawY);
-        ctx.stroke();
+        if (routePts && routePts.length >= 2) {
+          // Real A* road-snapped GTA V purple GPS polyline (outer neon glow + crisp core)
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+
+          ctx.strokeStyle = "rgba(168, 85, 247, 0.45)";
+          ctx.lineWidth = 6;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          for (let i = 0; i < routePts.length; i++) {
+            ctx.lineTo(toMapX(routePts[i][0]), toMapY(routePts[i][1]));
+          }
+          ctx.stroke();
+
+          ctx.strokeStyle = "#d946ef";
+          ctx.lineWidth = 2.8;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          for (let i = 0; i < routePts.length; i++) {
+            ctx.lineTo(toMapX(routePts[i][0]), toMapY(routePts[i][1]));
+          }
+          ctx.stroke();
+        } else {
+          ctx.strokeStyle = wp.color;
+          ctx.lineWidth = 2.2;
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(drawX, drawY);
+          ctx.stroke();
+        }
         ctx.restore();
 
         const pulse = 5 + Math.sin(now * 0.008) * 2.5;
@@ -234,7 +265,9 @@ export default function SaigonMinimap({
   }, [sceneData, vehiclesRef, stallsRef]);
 
   const distM = waypoint
-    ? Math.round(Math.hypot(waypoint.x - playerHud.x, waypoint.z - playerHud.z))
+    ? routeDistanceM && routeDistanceM > 5
+      ? Math.round(routeDistanceM)
+      : Math.round(Math.hypot(waypoint.x - playerHud.x, waypoint.z - playerHud.z))
     : null;
 
   return (

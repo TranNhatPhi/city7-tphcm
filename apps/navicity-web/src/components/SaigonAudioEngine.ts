@@ -13,6 +13,7 @@ export class SaigonAudioEngine {
   private engineGain: GainNode | null = null;
   private engineFilter: BiquadFilterNode | null = null;
   private rainGain: GainNode | null = null;
+  private screechGain: GainNode | null = null;
   private enabled = false;
 
   public isEnabled(): boolean {
@@ -101,6 +102,24 @@ export class SaigonAudioEngine {
     rainGain.connect(master);
     rainSrc.start();
 
+    // 3. GTA V Tire Drift Screech Synth (high-Q resonant bandpass over noise buffer)
+    const screechSrc = ctx.createBufferSource();
+    screechSrc.buffer = noiseBuf;
+    screechSrc.loop = true;
+
+    const screechFilter = ctx.createBiquadFilter();
+    screechFilter.type = "bandpass";
+    screechFilter.frequency.value = 1850;
+    screechFilter.Q.value = 7.5;
+
+    const screechGain = ctx.createGain();
+    screechGain.gain.value = 0.0;
+
+    screechSrc.connect(screechFilter);
+    screechFilter.connect(screechGain);
+    screechGain.connect(master);
+    screechSrc.start();
+
     this.ctx = ctx;
     this.masterGain = master;
     this.engineOsc = osc;
@@ -108,6 +127,7 @@ export class SaigonAudioEngine {
     this.engineGain = engineGain;
     this.engineFilter = engineFilter;
     this.rainGain = rainGain;
+    this.screechGain = screechGain;
   }
 
   public update(
@@ -115,9 +135,20 @@ export class SaigonAudioEngine {
     vehicleId: VehicleId,
     speedKmh: number,
     nitroActive: boolean,
-    rainIntensity: number
+    rainIntensity: number,
+    rpm = 0.2,
+    driftIntensity = 0
   ): void {
-    if (!this.enabled || !this.ctx || !this.engineOsc || !this.engineSubOsc || !this.engineGain || !this.engineFilter || !this.rainGain) {
+    if (
+      !this.enabled ||
+      !this.ctx ||
+      !this.engineOsc ||
+      !this.engineSubOsc ||
+      !this.engineGain ||
+      !this.engineFilter ||
+      !this.rainGain ||
+      !this.screechGain
+    ) {
       return;
     }
     const t = this.ctx.currentTime;
@@ -127,10 +158,12 @@ export class SaigonAudioEngine {
 
     if (mode !== "vehicle") {
       this.engineGain.gain.setTargetAtTime(0.0, t, 0.12);
+      this.screechGain.gain.setTargetAtTime(0.0, t, 0.08);
       return;
     }
 
-    // Distinct authentic pitch profile per vehicle class
+    // Authentic gearbox RPM engine pitch + tire drift screech!
+    const rpmClamped = Math.max(0.14, Math.min(1, rpm));
     const speedRatio = Math.min(1, speedKmh / 180);
     let baseFreq = 52;
     let maxFreq = 185;
@@ -141,32 +174,35 @@ export class SaigonAudioEngine {
       maxFreq = 250;
       targetVol = 0.14;
     } else if (vehicleId === "supercar") {
-      baseFreq = 62;
-      maxFreq = 310;
+      baseFreq = 66;
+      maxFreq = 325;
       targetVol = 0.22;
     } else if (vehicleId === "sedan") {
       baseFreq = 48;
-      maxFreq = 165;
+      maxFreq = 175;
       targetVol = 0.13;
     } else {
       baseFreq = 56;
-      maxFreq = 215;
+      maxFreq = 225;
       targetVol = 0.18;
     }
 
-    const freq = baseFreq + speedRatio * (maxFreq - baseFreq) + (nitroActive ? 48 : 0);
-    this.engineOsc.frequency.setTargetAtTime(freq, t, 0.06);
-    this.engineSubOsc.frequency.setTargetAtTime(freq * 0.5, t, 0.06);
+    const freq = baseFreq + rpmClamped * (maxFreq - baseFreq) + (nitroActive ? 45 : 0);
+    this.engineOsc.frequency.setTargetAtTime(freq, t, 0.05);
+    this.engineSubOsc.frequency.setTargetAtTime(freq * 0.5, t, 0.05);
     this.engineFilter.frequency.setTargetAtTime(
-      240 + speedRatio * 1100 + (nitroActive ? 900 : 0),
+      240 + rpmClamped * 1250 + (nitroActive ? 900 : 0),
       t,
-      0.08
+      0.07
     );
     this.engineGain.gain.setTargetAtTime(
-      targetVol * (0.45 + speedRatio * 0.55) * (nitroActive ? 1.35 : 1.0),
+      targetVol * (0.45 + speedRatio * 0.35 + rpmClamped * 0.25) * (nitroActive ? 1.35 : 1.0),
       t,
-      0.08
+      0.07
     );
+
+    // Tire screech when drifting on Saigon asphalt!
+    this.screechGain.gain.setTargetAtTime(driftIntensity * 0.28, t, 0.05);
   }
 
   /** Classic Vietnamese Saigon horn (`H` key): crisp motorbike beep-beep or dual-tone car horn! */

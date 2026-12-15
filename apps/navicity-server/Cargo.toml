@@ -9,6 +9,7 @@ axum = { workspace = true }
 navicity-core = { workspace = true }
 navicity-geo-pipeline = { workspace = true }
 navicity-schema = { workspace = true }
+navicity-world = { workspace = true }
 navicity-traffic = { workspace = true }
 navicity-urban = { workspace = true }
 serde = { workspace = true }

@@ -42,6 +42,7 @@ use navicity_traffic::{
 use navicity_urban::{
     PedestrianSnapshot, SaigonUrbanSim, SidewalkStall, UrbanLifeMetrics, WeatherMode, WeatherState,
 };
+use navicity_world::SaigonGraph;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
@@ -57,6 +58,7 @@ struct WebChunkPayload {
 
 struct LoadedArea {
     scene: Arc<SaigonWebScene>,
+    graph: Arc<SaigonGraph>,
     chunks: Arc<HashMap<(i32, i32), WebChunkPayload>>,
     traffic: RwLock<SaigonTrafficSim>,
     urban: RwLock<SaigonUrbanSim>,
@@ -144,6 +146,16 @@ fn default_area() -> String {
 #[derive(Deserialize)]
 struct ChunkBatchQuery {
     keys: String,
+}
+
+#[derive(Deserialize)]
+struct RouteQuery {
+    x0: f64,
+    z0: f64,
+    x1: f64,
+    z1: f64,
+    #[serde(default)]
+    vehicle: String,
 }
 
 #[derive(Deserialize)]
@@ -628,10 +640,12 @@ fn load_compiled_area(
         traffic_signals: export.traffic_signals,
     });
 
+    let graph = Arc::new(SaigonGraph::from_compiled(compiled_graph.clone()));
     let traffic = SaigonTrafficSim::new(compiled_graph.clone(), target_vehicles, 0x5A16_2026);
     let urban = SaigonUrbanSim::new(compiled_graph, target_npcs, macro_population, 0x5A16_9999);
     Some(LoadedArea {
         scene,
+        graph,
         chunks: Arc::new(chunk_map),
         traffic: RwLock::new(traffic),
         urban: RwLock::new(urban),
@@ -714,6 +728,26 @@ async fn api_chunks_batch(
     (
         StatusCode::OK,
         Json(serde_json::json!({ "chunks": out })),
+    )
+}
+
+async fn api_route(
+    State(state): State<AppState>,
+    Query(q): Query<RouteQuery>,
+) -> impl IntoResponse {
+    let Some(loaded) = state.areas.get(&state.primary_area) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "no compiled graph loaded" })),
+        );
+    };
+    let allow_bike_alleys = q.vehicle == "motorbike";
+    let route = loaded
+        .graph
+        .shortest_path_a_star(q.x0, q.z0, q.x1, q.z1, allow_bike_alleys);
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(route).unwrap_or_default()),
     )
 }
 
@@ -1080,6 +1114,7 @@ async fn main() {
         .route("/api/scene", get(api_scene_query))
         .route("/api/scene/v1a", get(api_scene_v1a))
         .route("/api/chunks", get(api_chunks_batch))
+        .route("/api/route", get(api_route))
         .route("/api/project", get(api_project))
         .route("/api/sim/timescale", post(api_set_timescale))
         .route("/api/sim/timeofday", post(api_set_time_of_day))

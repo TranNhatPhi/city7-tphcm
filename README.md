@@ -41,16 +41,17 @@ cargo bench -p navicity-world
 Stack Docker có gateway Caddy ở `http://localhost:3000` gom web + API + WebSocket về **một địa chỉ**, nên tunnel chỉ cần trỏ vào gateway.
 
 ```powershell
-# Quick tunnel: không cần tài khoản, link ngẫu nhiên *.trycloudflare.com (đổi mỗi lần khởi động lại)
-docker compose --profile tunnel up --build -d
+# Quick tunnel (đã bật mặc định cùng `docker compose up -d`), lấy link công khai *.trycloudflare.com:
+docker compose up -d
 docker compose logs cloudflared | Select-String trycloudflare.com
 
 # Named tunnel trên tên miền riêng: tạo tunnel trong Cloudflare Zero Trust,
 # trỏ Public Hostname tới service http://navicity-gateway:8080, chép token vào .env (xem .env.example)
-docker compose --profile tunnel-named up --build -d
+docker compose stop cloudflared
+docker compose --profile tunnel-named up -d cloudflared-named
 
-# Tắt tunnel
-docker compose --profile tunnel --profile tunnel-named stop cloudflared cloudflared-named
+# Tắt tunnel (chỉ chạy nội bộ localhost:3000)
+docker compose --profile tunnel-named stop cloudflared cloudflared-named
 ```
 > Bật tunnel là **công khai** game cho bất kỳ ai có link (kể cả API điều khiển mô phỏng). Tắt tunnel khi không cần chia sẻ.
 

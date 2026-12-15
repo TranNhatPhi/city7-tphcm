@@ -66,6 +66,7 @@ import type {
   PlayerSaveStateDto,
   ProjectResponse,
   RoadClosureZoneDto,
+  SaigonRouteDto,
   SaigonWebScene,
   ServerInfo,
   SidewalkStallDto,
@@ -81,6 +82,15 @@ import type {
 } from "@/types/navicity";
 
 const API_BASE = resolveApiBase(process.env.NEXT_PUBLIC_NAVICITY_API);
+
+/** Mirrors Rust `navicity_urban::classify_saigon_pop_zone` for live GTA V PopZone HUD readout. */
+function classifySaigonPopZoneLabel(x: number, z: number): string {
+  if (x < -1100) return "Chợ Lớn Q.5 · Q.10";
+  if (x > 1050 && z > -1400) return "Bờ sông Thủ Thiêm";
+  if (z < -1350) return "Bình Thạnh · Hàng Xanh";
+  if (x > 220 && z > -1150 && z < 350) return "Q.1 Tài chính · Nguyễn Huệ";
+  return "Chợ Bến Thành · Trung tâm";
+}
 
 export default function DigitalTwinShell() {
   const [info, setInfo] = useState<ServerInfo | null>(null);
@@ -104,6 +114,10 @@ export default function DigitalTwinShell() {
     headingDeg: 41,
     nitroPct: 100,
     nitroActive: false,
+    gear: 1,
+    rpm: 0.16,
+    isDrifting: false,
+    driftIntensity: 0,
   });
 
   const [hud, setHud] = useState<{
@@ -143,6 +157,7 @@ export default function DigitalTwinShell() {
       open_sidewalk_stalls: 0,
       active_pedestrians: 0,
       sheltering_npcs: 0,
+      seated_scenario_npcs: 0,
     },
   });
 
@@ -156,6 +171,7 @@ export default function DigitalTwinShell() {
     waterways: true,
     npcsAndStalls: true,
     congestionHeatmap: false,
+    hdrBloom: true,
   });
 
   const [flyTarget, setFlyTarget] = useState<CameraFlyTarget | null>(null);
@@ -209,6 +225,14 @@ export default function DigitalTwinShell() {
     loaded: 0,
     total: 0,
   });
+  const [gpsRoute, setGpsRoute] = useState<SaigonRouteDto | null>(null);
+  const lastRouteQueryRef = useRef<{
+    x: number;
+    z: number;
+    gx: number;
+    gz: number;
+    vehicle: VehicleId;
+  } | null>(null);
   const audioRef = useRef<SaigonAudioEngine | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nearbyRef = useRef<NearbyInteractable | null>(null);
@@ -229,9 +253,19 @@ export default function DigitalTwinShell() {
       vehicleId,
       playerHud.speedKmh,
       playerHud.nitroActive,
-      hud.weather.rain_intensity
+      hud.weather.rain_intensity,
+      playerHud.rpm,
+      playerHud.driftIntensity
     );
-  }, [controlMode, vehicleId, playerHud.speedKmh, playerHud.nitroActive, hud.weather.rain_intensity]);
+  }, [
+    controlMode,
+    vehicleId,
+    playerHud.speedKmh,
+    playerHud.nitroActive,
+    playerHud.rpm,
+    playerHud.driftIntensity,
+    hud.weather.rain_intensity,
+  ]);
 
   const showToast = useCallback((title: string, subtitle: string) => {
     setGameplayToast({ title, subtitle });
@@ -251,6 +285,47 @@ export default function DigitalTwinShell() {
     currentMissionObj && activeMission
       ? currentMissionObj.steps[activeMission.stepIndex] ?? null
       : null;
+
+  // GTA V Real A* Turn-by-Turn GPS Route Query (re-routes on target/vehicle change or >75m movement)
+  useEffect(() => {
+    if (!currentMissionStep) {
+      setGpsRoute(null);
+      lastRouteQueryRef.current = null;
+      return;
+    }
+    const prev = lastRouteQueryRef.current;
+    const movedM = prev ? Math.hypot(playerHud.x - prev.x, playerHud.z - prev.z) : Infinity;
+    const targetChanged =
+      !prev ||
+      prev.gx !== currentMissionStep.x ||
+      prev.gz !== currentMissionStep.z ||
+      prev.vehicle !== vehicleId;
+
+    if (!targetChanged && movedM < 75) return;
+
+    lastRouteQueryRef.current = {
+      x: playerHud.x,
+      z: playerHud.z,
+      gx: currentMissionStep.x,
+      gz: currentMissionStep.z,
+      vehicle: vehicleId,
+    };
+
+    const controller = new AbortController();
+    const url = `${API_BASE}/api/route?x0=${playerHud.x.toFixed(1)}&z0=${playerHud.z.toFixed(1)}&x1=${currentMissionStep.x.toFixed(1)}&z1=${currentMissionStep.z.toFixed(1)}&vehicle=${vehicleId}`;
+    fetch(url, { signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: SaigonRouteDto | null) => {
+        if (data && data.points_xz.length >= 2) {
+          setGpsRoute(data);
+        }
+      })
+      .catch(() => {
+        // Ignore transient aborts while moving
+      });
+
+    return () => controller.abort();
+  }, [currentMissionStep, playerHud.x, playerHud.z, vehicleId]);
 
   // GTA 5 hotkeys: ESC closes modals / exits to Observer, F enters/exits vehicle, V cycles Garage, E interacts!
   useEffect(() => {
@@ -700,6 +775,7 @@ export default function DigitalTwinShell() {
               }
             : null
         }
+        gpsRoutePoints={gpsRoute?.points_xz ?? null}
         playerTeleport={playerTeleport}
         nitroRefillNonce={nitroRefillNonce}
         onFpsSample={handleFps}
@@ -1085,6 +1161,7 @@ export default function DigitalTwinShell() {
                 ["signals", "Đèn giao thông OSM (Xanh/Đỏ)"],
                 ["traffic", "Dòng xe máy & ô tô (SaigonGraph)"],
                 ["npcsAndStalls", "NPC Đi bộ & Quán Vỉa hè 24h"],
+                ["hdrBloom", "Đồ họa Đêm HDR Bloom (RAGE)"],
                 ["congestionHeatmap", "Heatmap Kẹt xe Quy hoạch"],
                 ["waterways", "Sông Sài Gòn & Kênh rạch"],
                 ["chunkGrid", "Lưới Chunk UTM (256m)"],
@@ -1133,10 +1210,17 @@ export default function DigitalTwinShell() {
             </div>
             <div className="mt-1.5 flex justify-between border-t border-slate-800 pt-1.5 text-[10px]">
               <span className="text-orange-200">
-                Quán vỉa hè mở: <b>{hud.urban.open_sidewalk_stalls}</b>
+                Quán vỉa hè: <b>{hud.urban.open_sidewalk_stalls}</b> · Ngồi ghế:{" "}
+                <b>{hud.urban.seated_scenario_npcs ?? 0}</b>
               </span>
               <span className="text-sky-300">
-                NPC trú mưa: <b>{hud.urban.sheltering_npcs}</b>
+                Trú mưa: <b>{hud.urban.sheltering_npcs}</b>
+              </span>
+            </div>
+            <div className="mt-1 flex items-center justify-between rounded-md bg-slate-950/75 px-2 py-1 text-[10px]">
+              <span className="text-slate-400">PopZone:</span>
+              <span className="font-semibold text-emerald-300">
+                {classifySaigonPopZoneLabel(playerHud.x, playerHud.z)}
               </span>
             </div>
           </div>
@@ -1240,14 +1324,18 @@ export default function DigitalTwinShell() {
                 Chặng {activeMission.stepIndex + 1}/{currentMissionObj.steps.length}:{" "}
                 {currentMissionStep.label}
               </span>
-              <span className="rounded bg-amber-400/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+              <span className="rounded bg-fuchsia-500/20 px-1.5 py-0.5 font-mono text-[10px] text-fuchsia-300">
+                GPS{" "}
                 {Math.round(
-                  Math.hypot(
-                    currentMissionStep.x - playerHud.x,
-                    currentMissionStep.z - playerHud.z
-                  )
+                  gpsRoute?.total_distance_m ??
+                    Math.hypot(
+                      currentMissionStep.x - playerHud.x,
+                      currentMissionStep.z - playerHud.z
+                    )
                 )}
                 m
+                {gpsRoute ? ` · ~${Math.max(1, Math.round(gpsRoute.estimated_sec))}s` : ""}
+                {gpsRoute && vehicleId === "motorbike" ? " (Hẻm thông)" : ""}
               </span>
             </div>
             <div className="text-[10px] text-slate-400">
@@ -1284,6 +1372,8 @@ export default function DigitalTwinShell() {
             playerHud={playerHud}
             vehiclesRef={vehiclesRef}
             stallsRef={stallsRef}
+            routePoints={gpsRoute?.points_xz ?? null}
+            routeDistanceM={gpsRoute?.total_distance_m ?? null}
             waypoint={
               currentMissionStep && currentMissionObj
                 ? {
@@ -1608,19 +1698,25 @@ export default function DigitalTwinShell() {
               <div className="flex items-baseline gap-1.5">
                 <span
                   className={`font-mono text-3xl font-extrabold ${
-                    playerHud.speedKmh > 65
-                      ? "text-rose-400"
-                      : playerHud.nitroActive
-                        ? "text-cyan-300"
-                        : "text-white"
+                    playerHud.nitroActive ? "text-cyan-300" : "text-white"
                   }`}
                 >
                   {playerHud.speedKmh.toFixed(0)}
                 </span>
                 <span className="text-xs font-semibold text-slate-400">km/h</span>
+                {controlMode === "vehicle" && (
+                  <span className="ml-1 rounded border border-slate-600 bg-slate-950 px-1.5 py-0.5 font-mono text-xs font-black text-sky-300">
+                    {playerHud.gear === 0 ? "R" : `G${playerHud.gear}`}
+                  </span>
+                )}
+                {controlMode === "vehicle" && playerHud.isDrifting && (
+                  <span className="animate-pulse rounded bg-amber-400 px-1.5 py-0.5 font-mono text-[10px] font-black text-slate-950">
+                    DRIFT!
+                  </span>
+                )}
               </div>
               {controlMode === "vehicle" && (
-                <div className="flex flex-1 flex-col gap-0.5">
+                <div className="flex flex-1 flex-col gap-1">
                   <div className="flex items-center justify-between text-[9px] font-bold tracking-wider uppercase">
                     <span
                       className={
@@ -1636,7 +1732,19 @@ export default function DigitalTwinShell() {
                     </span>
                     <span className="font-mono text-cyan-300">NOS {playerHud.nitroPct}%</span>
                   </div>
-                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                  {/* Live RAGE Engine RPM Tachometer Bar */}
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className={`h-full transition-all duration-75 ${
+                        playerHud.rpm > 0.85
+                          ? "bg-gradient-to-r from-amber-400 to-rose-500"
+                          : "bg-gradient-to-r from-emerald-400 via-sky-400 to-amber-300"
+                      }`}
+                      style={{ width: `${Math.round(playerHud.rpm * 100)}%` }}
+                    />
+                  </div>
+                  {/* Nitro Gauge */}
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
                     <div
                       className={`h-full transition-all ${
                         playerHud.nitroActive
@@ -1651,8 +1759,8 @@ export default function DigitalTwinShell() {
             </div>
             <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-300">
               <span>
-                <b>Kéo chuột</b> Xoay 360° · <b>C</b> Nhìn mặt · <b>H</b> Còi · <b>V</b> Đổi xe ·{" "}
-                <b>F</b> Lên/Xuống
+                <b>Space</b> Phanh/Drift · <b>Shift</b> Nitro · <b>Kéo chuột</b> 360° · <b>H</b>{" "}
+                Còi · <b>V</b> Đổi xe · <b>F</b> Lên/Xuống
               </span>
               {controlMode === "vehicle" && (
                 <div className="flex items-center gap-1.5">
@@ -1753,9 +1861,8 @@ export default function DigitalTwinShell() {
                     điều khiển xe máy.
                   </li>
                   <li>
-                    <b>Hệ thống 12 điểm GPLX:</b> Vượt đèn đỏ tại 867 giao lộ thật bị trừ <b>4 điểm</b>{" "}
-                    (phạt mô phỏng 5tr xe máy / 19tr ô tô); vượt tốc độ nội đô <b>60 km/h</b> bị
-                    trừ <b>2–6 điểm</b> theo đúng khung NĐ 168/2024.
+                    <b>Hệ thống 12 điểm GPLX:</b> Vượt đèn đỏ tại các giao lộ đèn tín hiệu OSM bị
+                    trừ <b>4 điểm</b> (phạt mô phỏng 5tr xe máy / 19tr ô tô theo NĐ 168/2024).
                   </li>
                   <li>
                     Hỗ trợ nút <b>Khóa 60 km/h</b> để lái xe đúng luật giao thông nội đô TP.HCM.

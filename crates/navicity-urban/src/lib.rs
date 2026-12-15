@@ -109,9 +109,83 @@ pub struct UrbanLifeMetrics {
     pub open_sidewalk_stalls: usize,
     pub active_pedestrians: usize,
     pub sheltering_npcs: usize,
+    pub seated_scenario_npcs: usize,
 }
 
-/// NPC pedestrian activity driven by Utility AI + time-of-day + rain.
+/// GTA V-inspired District PopZone classification assigning realistic Ho Chi Minh City
+/// NPC & street-life character composition to each area of the 8-district V2 map.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaigonPopZone {
+    /// Bến Nghé – Nguyễn Huệ – Bitexco – Đồng Khởi (High Office + Áo Dài + Shipper)
+    District1Financial = 0,
+    /// Chợ Bến Thành – Lê Lợi – Phạm Ngũ Lão (High Vendors + Street Youth + Shipper)
+    BenThanhMarket = 1,
+    /// Chợ Lớn Q.5 – Ngã 6 Cộng Hòa – Q.10 (Traditional Vendors + Locals + Shippers)
+    ChoLonCommercial = 2,
+    /// Công viên Bờ sông Thủ Thiêm – Bến Bạch Đằng – Thảo Cầm Viên (Youth + Áo Dài Leisure)
+    ThuThiemRiverside = 3,
+    /// Bình Thạnh – Hàng Xanh – Phú Nhuận – Kênh Nhiêu Lộc (Students + Commuters + Shippers)
+    BinhThanhCampus = 4,
+}
+
+/// Classifies any `WorldPos (x, z)` meter coordinate (origin = Chợ Bến Thành) into its TP.HCM PopZone.
+pub fn classify_saigon_pop_zone(x: f64, z: f64) -> SaigonPopZone {
+    if x < -1_100.0 {
+        SaigonPopZone::ChoLonCommercial
+    } else if x > 1_050.0 && z > -1_400.0 {
+        SaigonPopZone::ThuThiemRiverside
+    } else if z < -1_350.0 {
+        SaigonPopZone::BinhThanhCampus
+    } else if x > 220.0 && z > -1_150.0 && z < 350.0 {
+        SaigonPopZone::District1Financial
+    } else {
+        SaigonPopZone::BenThanhMarket
+    }
+}
+
+/// Selects a weighted Vietnamese NPC archetype matching the local `SaigonPopZone` PopGroup!
+/// `0=OfficeWorker, 1=TechShipper, 2=NonLaVendor, 3=AoDai, 4=StreetYouth, 5=LocalResident`
+fn archetype_for_pop_zone(zone: SaigonPopZone, id: u32) -> u8 {
+    let bucket = (id.wrapping_mul(2654435761) >> 24) % 100;
+    match zone {
+        SaigonPopZone::District1Financial => match bucket {
+            0..=41 => 0,  // 42% Q.1 Office workers
+            42..=61 => 1, // 20% Tech Shippers
+            62..=77 => 3, // 16% Áo Dài
+            78..=91 => 4, // 14% Gen-Z street youth
+            _ => 5,
+        },
+        SaigonPopZone::BenThanhMarket => match bucket {
+            0..=27 => 2,  // 28% Nón Lá street vendors
+            28..=51 => 1, // 24% Shippers
+            52..=73 => 4, // 22% Street youth
+            74..=87 => 3, // 14% Áo Dài
+            _ => 0,
+        },
+        SaigonPopZone::ChoLonCommercial => match bucket {
+            0..=35 => 2,  // 36% Chợ Lớn traditional vendors (Nón Lá)
+            36..=63 => 5, // 28% Local residents
+            64..=85 => 1, // 22% Delivery shippers
+            _ => 4,
+        },
+        SaigonPopZone::ThuThiemRiverside => match bucket {
+            0..=37 => 4,  // 38% Youth strolling riverside park
+            38..=67 => 3, // 30% Áo Dài photo-walk
+            68..=84 => 5, // 17% Residents
+            _ => 0,
+        },
+        SaigonPopZone::BinhThanhCampus => match bucket {
+            0..=33 => 4,  // 34% Students / Youth
+            34..=59 => 1, // 26% Shippers
+            60..=77 => 0, // 18% Office commuters
+            78..=89 => 2, // 12% Vendors
+            _ => 5,
+        },
+    }
+}
+
+/// NPC pedestrian activity driven by Utility AI + Scenario Points + time-of-day + rain.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NpcActivity {
@@ -119,6 +193,8 @@ pub enum NpcActivity {
     ParkStroll = 1,
     SidewalkDining = 2,
     ShelteringRain = 3,
+    /// GTA V-style Scenario Point: Seated on Saigon sidewalk plastic stool drinking coffee / eating!
+    ScenarioSeated = 4,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130,10 +206,12 @@ struct NpcAgent {
     speed_mps: f32,
     side_sign: f32,
     activity: NpcActivity,
+    /// Optional index into `stalls` when seated at a sidewalk café Scenario Point
+    scenario_stall_idx: Option<usize>,
     rng: u64,
 }
 
-/// Authentic Vietnamese / Saigon everyday street NPC archetypes.
+/// Authentic Vietnamese / Saigon everyday street NPC archetypes + PopZone ID.
 /// `0=OfficeWorker, 1=TechShipper, 2=NonLaVendor, 3=AoDai, 4=StreetYouth, 5=LocalResident`
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct PedestrianSnapshot {
@@ -143,6 +221,7 @@ pub struct PedestrianSnapshot {
     pub yaw: f32,
     pub activity: u8,
     pub archetype: u8,
+    pub zone_id: u8,
 }
 
 /// Combined Saigon Weather, Sidewalk Economy & Pedestrian NPC Simulator.
@@ -208,12 +287,13 @@ impl SaigonUrbanSim {
                     speed_mps: 1.15 + ((r >> 16) % 10) as f32 * 0.06,
                     side_sign: if (r & 1) == 0 { 1.0 } else { -1.0 },
                     activity,
+                    scenario_stall_idx: None,
                     rng: next_u64(&mut rng),
                 });
             }
         }
 
-        // 2. Place up to 240 Saigon Sidewalk Economy stalls along C1 street sidewalks
+        // 2. Place up to 320 Saigon Sidewalk Economy stalls along C1 street sidewalks
         let c1_edges: Vec<usize> = graph
             .edges
             .iter()
@@ -222,7 +302,7 @@ impl SaigonUrbanSim {
             .map(|(idx, _)| idx)
             .collect();
         let mut stalls = Vec::new();
-        let max_stalls = 240.min(c1_edges.len());
+        let max_stalls = 320.min(c1_edges.len());
         let stride = (c1_edges.len() / max_stalls.max(1)).max(1);
         for (k, &e_idx) in c1_edges.iter().step_by(stride).take(max_stalls).enumerate() {
             let edge = graph.edges[e_idx];
@@ -242,6 +322,15 @@ impl SaigonUrbanSim {
                 shift: (k % 3) as u8,
                 is_open: false,
             });
+        }
+
+        // 3. Assign ~22% of NPCs as Sidewalk Café Scenario Point patrons (sit on plastic stools when stall is open & dry!)
+        if !stalls.is_empty() {
+            for (idx, npc) in npcs.iter_mut().enumerate() {
+                if idx.is_multiple_of(5) {
+                    npc.scenario_stall_idx = Some(idx % stalls.len());
+                }
+            }
         }
 
         Self {
@@ -279,9 +368,16 @@ impl SaigonUrbanSim {
             let mut npc = self.npcs[i];
             let edge = self.graph.edges[npc.edge_idx];
 
-            // Utility AI state evaluation
+            // Utility AI + Scenario Point state evaluation
+            let assigned_stall_open = npc
+                .scenario_stall_idx
+                .and_then(|si| self.stalls.get(si))
+                .is_some_and(|s| s.is_open);
+
             if heavy_rain {
                 npc.activity = NpcActivity::ShelteringRain;
+            } else if assigned_stall_open {
+                npc.activity = NpcActivity::ScenarioSeated;
             } else if edge.road_class == 4 {
                 npc.activity = NpcActivity::ParkStroll;
             } else if ((6.0..=8.5).contains(&hour)
@@ -295,7 +391,7 @@ impl SaigonUrbanSim {
             }
 
             // NPCs seeking rain shelter hurry along sidewalk then pause under awnings;
-            // dining NPCs pause briefly at sidewalk stalls
+            // ScenarioSeated NPCs stay seated on plastic stools sipping coffee
             let speed_mult = match npc.activity {
                 NpcActivity::ShelteringRain => {
                     if npc.dist_m < 4.0 || edge.length_m - npc.dist_m < 4.0 {
@@ -304,6 +400,7 @@ impl SaigonUrbanSim {
                         1.85 // Hurrying out of the rain!
                     }
                 }
+                NpcActivity::ScenarioSeated => 0.0,
                 NpcActivity::SidewalkDining => 0.12,
                 NpcActivity::ParkStroll => 0.85,
                 NpcActivity::Walking => 1.0,
@@ -356,35 +453,53 @@ impl SaigonUrbanSim {
     ) -> (Vec<PedestrianSnapshot>, Vec<SidewalkStall>, UrbanLifeMetrics) {
         let mut peds = Vec::with_capacity(self.npcs.len());
         let mut sheltering = 0usize;
+        let mut seated_scenarios = 0usize;
 
         for npc in &self.npcs {
-            let edge = self.graph.edges[npc.edge_idx];
-            let a = self.graph.nodes[npc.from_node as usize];
-            let b = self.graph.nodes[edge.target_node as usize];
-            let t = f64::from((npc.dist_m / edge.length_m.max(0.5)).clamp(0.0, 1.0));
-            let dx = b.x - a.x;
-            let dz = b.z - a.z;
-            let len = dx.hypot(dz).max(1e-4);
-            // Walk neatly on the sidewalk outside the road carriageway
-            let sidewalk_offset = if edge.road_class == 4 {
-                f64::from(npc.side_sign) * 0.6
+            let (x, z, yaw) = if npc.activity == NpcActivity::ScenarioSeated
+                && let Some(st_idx) = npc.scenario_stall_idx
+                && let Some(st) = self.stalls.get(st_idx)
+            {
+                seated_scenarios += 1;
+                // Position seated patron neatly on one of the plastic stools around the sidewalk stall
+                let angle = f64::from(npc.id % 6) * (std::f64::consts::TAU / 6.0);
+                let sx = st.x + angle.cos() * 1.9;
+                let sz = st.z + angle.sin() * 1.9;
+                let face_stall = (st.x - sx).atan2(st.z - sz) as f32;
+                (sx, sz, face_stall)
             } else {
-                f64::from(npc.side_sign) * (f64::from(edge.width_m) * 0.48 + 0.9)
+                let edge = self.graph.edges[npc.edge_idx];
+                let a = self.graph.nodes[npc.from_node as usize];
+                let b = self.graph.nodes[edge.target_node as usize];
+                let t = f64::from((npc.dist_m / edge.length_m.max(0.5)).clamp(0.0, 1.0));
+                let dx = b.x - a.x;
+                let dz = b.z - a.z;
+                let len = dx.hypot(dz).max(1e-4);
+                let sidewalk_offset = if edge.road_class == 4 {
+                    f64::from(npc.side_sign) * 0.6
+                } else {
+                    f64::from(npc.side_sign) * (f64::from(edge.width_m) * 0.48 + 0.9)
+                };
+                (
+                    a.x + dx * t + (-dz / len) * sidewalk_offset,
+                    a.z + dz * t + (dx / len) * sidewalk_offset,
+                    (dx / len).atan2(dz / len) as f32,
+                )
             };
 
-            let x = a.x + dx * t + (-dz / len) * sidewalk_offset;
-            let z = a.z + dz * t + (dx / len) * sidewalk_offset;
-            let yaw = (dx / len).atan2(dz / len) as f32;
             if npc.activity == NpcActivity::ShelteringRain {
                 sheltering += 1;
             }
+            let zone = classify_saigon_pop_zone(x, z);
+            let archetype = archetype_for_pop_zone(zone, npc.id);
             peds.push(PedestrianSnapshot {
                 id: npc.id,
                 x,
                 z,
                 yaw,
                 activity: npc.activity as u8,
-                archetype: (npc.id % 6) as u8,
+                archetype,
+                zone_id: zone as u8,
             });
         }
 
@@ -440,6 +555,7 @@ impl SaigonUrbanSim {
             open_sidewalk_stalls: open_stalls.len(),
             active_pedestrians: peds.len(),
             sheltering_npcs: sheltering,
+            seated_scenario_npcs: seated_scenarios,
         };
 
         (peds, open_stalls, metrics)
@@ -463,5 +579,25 @@ mod tests {
         assert!(w.rain_intensity > 0.9);
         assert!(w.road_wetness > 0.8);
         assert!(w.temperature_c < initial_temp);
+    }
+
+    #[test]
+    fn pop_zones_classify_saigon_districts_distinctly() {
+        assert_eq!(
+            classify_saigon_pop_zone(500.0, -200.0),
+            SaigonPopZone::District1Financial
+        );
+        assert_eq!(
+            classify_saigon_pop_zone(-3200.0, 800.0),
+            SaigonPopZone::ChoLonCommercial
+        );
+        assert_eq!(
+            classify_saigon_pop_zone(1800.0, -200.0),
+            SaigonPopZone::ThuThiemRiverside
+        );
+        assert_eq!(
+            classify_saigon_pop_zone(1200.0, -2800.0),
+            SaigonPopZone::BinhThanhCampus
+        );
     }
 }

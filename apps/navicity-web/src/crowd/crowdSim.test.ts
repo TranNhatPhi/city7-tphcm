@@ -80,3 +80,10 @@ test("perf: 250 npcs step under 1.5 ms average", () => {
   for (let i = 0; i < 600; i++) sim.step(frameInput({ nowSec: i / 60 }));
   expect((performance.now() - t0) / 600).toBeLessThan(1.5);
 });
+
+test("walking npcs look where they walk (headYaw follows yaw)", () => {
+  const sim = new CrowdSim(gridNetwork(), 4);
+  sim.step(frameInput());
+  const out = sim.step(frameInput({ nowSec: 1 / 60 }));
+  for (const p of out.peds) expect(p.headYaw).toBeCloseTo(p.yaw, 9);
+});

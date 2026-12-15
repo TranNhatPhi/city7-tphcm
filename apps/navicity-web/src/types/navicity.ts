@@ -190,9 +190,12 @@ export interface PedestrianSnapshotDto {
   x: number;
   z: number;
   yaw: number;
+  /** 0=Walking, 1=ParkStroll, 2=SidewalkDining, 3=ShelteringRain, 4=ScenarioSeated */
   activity: number;
   /** 0=OfficeWorker, 1=TechShipper, 2=NonLaVendor, 3=AoDai, 4=StreetYouth, 5=LocalResident */
   archetype: number;
+  /** 0=District1Financial, 1=BenThanhMarket, 2=ChoLonCommercial, 3=ThuThiemRiverside, 4=BinhThanhCampus */
+  zone_id?: number;
 }
 
 export interface SidewalkStallDto {
@@ -239,6 +242,7 @@ export interface UrbanLifeMetricsDto {
   open_sidewalk_stalls: number;
   active_pedestrians: number;
   sheltering_npcs: number;
+  seated_scenario_npcs?: number;
 }
 
 export interface TelemetryFrame {
@@ -280,6 +284,7 @@ export interface LayerVisibility {
   waterways: boolean;
   npcsAndStalls: boolean;
   congestionHeatmap: boolean;
+  hdrBloom: boolean;
 }
 
 export interface CameraFlyTarget {
@@ -299,10 +304,20 @@ export interface PlayerHudTelemetry {
   headingDeg: number;
   nitroPct: number;
   nitroActive: boolean;
+  gear: number;
+  rpm: number;
+  isDrifting: boolean;
+  driftIntensity: number;
+}
+
+export interface SaigonRouteDto {
+  total_distance_m: number;
+  estimated_sec: number;
+  points_xz: [number, number][];
 }
 
 export interface TrafficViolationEvent {
-  type: "red_light" | "speeding";
+  type: "red_light";
   pointsDeducted: number;
   fineVnd: number;
   title: string;
