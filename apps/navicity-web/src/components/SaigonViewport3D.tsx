@@ -55,7 +55,6 @@ interface SaigonViewport3DProps {
   customGlbUrl: string | null;
   vehicleId: VehicleId;
   speedLimiterVn: boolean;
-  licenseSuspended: boolean;
   closureToolActive: boolean;
   flyTarget: CameraFlyTarget | null;
   missionWaypoint: { x: number; z: number; color: string } | null;
@@ -897,7 +896,6 @@ export default function SaigonViewport3D({
   customGlbUrl,
   vehicleId,
   speedLimiterVn,
-  licenseSuspended,
   closureToolActive,
   flyTarget,
   missionWaypoint,
@@ -929,8 +927,6 @@ export default function SaigonViewport3D({
 
   const speedLimiterRef = useRef(speedLimiterVn);
   speedLimiterRef.current = speedLimiterVn;
-  const licenseSuspendedRef = useRef(licenseSuspended);
-  licenseSuspendedRef.current = licenseSuspended;
   const onViolationRef = useRef(onTrafficViolation);
   onViolationRef.current = onTrafficViolation;
   const missionWaypointRef = useRef(missionWaypoint);
@@ -1834,14 +1830,12 @@ export default function SaigonViewport3D({
         const spec = SAIGON_VEHICLE_SPECS[activeVehicle];
 
         const baseMaxSpeed = isWalking ? 5.6 : spec.maxSpeedMs * (1 - wetness * 0.1);
-        // Vietnam Road Traffic Law 2024 urban speed limit: 60 km/h (16.67 m/s), or 40 km/h if 0/12 GPLX pts
+        // Optional player-enabled urban speed lock: 60 km/h (16.67 m/s)
         const maxSpeed = isWalking
           ? baseMaxSpeed
-          : licenseSuspendedRef.current
-            ? Math.min(baseMaxSpeed, 40 / 3.6)
-            : speedLimiterRef.current
-              ? Math.min(baseMaxSpeed, 60 / 3.6)
-              : baseMaxSpeed;
+          : speedLimiterRef.current
+            ? Math.min(baseMaxSpeed, 60 / 3.6)
+            : baseMaxSpeed;
         const accel = isWalking ? 18.0 : spec.accel;
         const turnRate = isWalking ? 3.2 : spec.turnRate;
 
@@ -1855,7 +1849,6 @@ export default function SaigonViewport3D({
         const wantsNitro =
           !isWalking &&
           !speedLimiterRef.current &&
-          !licenseSuspendedRef.current &&
           (pressedKeys.has("ShiftLeft") || pressedKeys.has("ShiftRight")) &&
           throttle > 0 &&
           !braking &&

@@ -689,7 +689,6 @@ export default function DigitalTwinShell() {
         customGlbUrl={customGlbUrl}
         vehicleId={vehicleId}
         speedLimiterVn={speedLimiterVn}
-        licenseSuspended={licensePoints <= 0}
         closureToolActive={closureToolActive}
         flyTarget={flyTarget}
         missionWaypoint={
@@ -1581,7 +1580,7 @@ export default function DigitalTwinShell() {
               title="Giới hạn tốc độ tối đa khu vực đông dân cư TP.HCM: 60 km/h (Luật TTATGTĐB 2024)"
               className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border-4 border-red-600 bg-white font-mono text-base font-black text-slate-950 shadow-md"
             >
-              {licensePoints <= 0 ? "40" : "60"}
+              60
             </div>
           )}
           <div className="min-w-[270px] text-left">
