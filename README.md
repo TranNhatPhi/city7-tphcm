@@ -37,6 +37,23 @@ cargo bench -p navicity-world
 .\tools\package-windows-release.ps1
 ```
 
+### Chia sẻ ra Internet bằng Cloudflare Tunnel (Docker)
+Stack Docker có gateway Caddy ở `http://localhost:3000` gom web + API + WebSocket về **một địa chỉ**, nên tunnel chỉ cần trỏ vào gateway.
+
+```powershell
+# Quick tunnel: không cần tài khoản, link ngẫu nhiên *.trycloudflare.com (đổi mỗi lần khởi động lại)
+docker compose --profile tunnel up --build -d
+docker compose logs cloudflared | Select-String trycloudflare.com
+
+# Named tunnel trên tên miền riêng: tạo tunnel trong Cloudflare Zero Trust,
+# trỏ Public Hostname tới service http://navicity-gateway:8080, chép token vào .env (xem .env.example)
+docker compose --profile tunnel-named up --build -d
+
+# Tắt tunnel
+docker compose --profile tunnel --profile tunnel-named stop cloudflared cloudflared-named
+```
+> Bật tunnel là **công khai** game cho bất kỳ ai có link (kể cả API điều khiển mô phỏng). Tắt tunnel khi không cần chia sẻ.
+
 ## Tài liệu Dự án
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [GDD.md](docs/GDD.md) · [TDD.md](docs/TDD.md)
 - [VIETNAM_LEGAL_COMPLIANCE.md](docs/VIETNAM_LEGAL_COMPLIANCE.md) · [DATA_SOURCES.md](docs/DATA_SOURCES.md) · [ASSET_MANIFEST.toml](assets/ASSET_MANIFEST.toml)

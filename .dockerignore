@@ -12,3 +12,4 @@ apps/navicity-web/.next
 apps/navicity-web/out
 *.log
 *.pdb
+.env

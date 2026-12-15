@@ -1,0 +1,14 @@
+# NaviCity single-origin gateway: web + API + WebSocket on one address,
+# so the browser (and a Cloudflare tunnel) only needs one URL.
+:8080 {
+	encode gzip
+
+	@server path /api/* /ws/* /health
+	handle @server {
+		reverse_proxy navicity-server:3030
+	}
+
+	handle {
+		reverse_proxy navicity-web:3000
+	}
+}

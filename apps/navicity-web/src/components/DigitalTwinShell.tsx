@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { resolveApiBase, telemetryWsUrl } from "@/lib/apiEndpoints";
 import {
   Activity,
   Award,
@@ -79,8 +80,7 @@ import type {
   WeatherStateDto,
 } from "@/types/navicity";
 
-const API_BASE = process.env.NEXT_PUBLIC_NAVICITY_API ?? "http://localhost:3030";
-const WS_URL = API_BASE.replace(/^http/, "ws") + "/ws/telemetry";
+const API_BASE = resolveApiBase(process.env.NEXT_PUBLIC_NAVICITY_API);
 
 export default function DigitalTwinShell() {
   const [info, setInfo] = useState<ServerInfo | null>(null);
@@ -325,7 +325,7 @@ export default function DigitalTwinShell() {
 
     const connect = () => {
       setWsStatus("connecting");
-      ws = new WebSocket(WS_URL);
+      ws = new WebSocket(telemetryWsUrl(API_BASE, window.location));
       ws.onopen = () => setWsStatus("live");
       ws.onmessage = (ev) => {
         try {
