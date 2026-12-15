@@ -6,6 +6,7 @@ members = [
     "crates/navicity-world",
     "crates/navicity-geo-pipeline",
     "crates/navicity-traffic",
+    "crates/navicity-urban",
     "apps/navicity-cli",
     "apps/navicity-game",
     "apps/navicity-server",
@@ -23,6 +24,7 @@ navicity-schema = { path = "crates/navicity-schema" }
 navicity-world = { path = "crates/navicity-world" }
 navicity-geo-pipeline = { path = "crates/navicity-geo-pipeline" }
 navicity-traffic = { path = "crates/navicity-traffic" }
+navicity-urban = { path = "crates/navicity-urban" }
 
 # Engine & ECS (Bevy 0.20)
 bevy = { version = "0.20", default-features = true }

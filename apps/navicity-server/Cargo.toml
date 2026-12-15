@@ -10,6 +10,7 @@ navicity-core = { workspace = true }
 navicity-geo-pipeline = { workspace = true }
 navicity-schema = { workspace = true }
 navicity-traffic = { workspace = true }
+navicity-urban = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

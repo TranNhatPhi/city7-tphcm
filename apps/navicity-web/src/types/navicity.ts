@@ -14,6 +14,10 @@ export type BuildingArchetype =
   | "MarketAndCivic"
   | "HeroLandmark";
 
+export type WeatherMode = "auto" | "clear" | "rain" | "monsoon";
+export type ControlMode = "observer" | "vehicle" | "walk";
+export type VehicleId = "motorbike" | "supercar" | "vinfast" | "police";
+
 export interface ThreadPoolPlan {
   profile: "Workstation128G" | "Consumer16G" | "WebWasm";
   logical_cpus: number;
@@ -145,6 +149,14 @@ export interface SaigonWebScene {
   traffic_signals: TrafficSignalDto[];
 }
 
+export interface WeatherStateDto {
+  mode: WeatherMode;
+  rain_intensity: number;
+  road_wetness: number;
+  temperature_c: number;
+  humidity_pct: number;
+}
+
 export interface VehicleAgentDto {
   id: number;
   kind: "motorbike" | "car" | "bus";
@@ -160,8 +172,39 @@ export interface SignalSnapshotDto {
   node_id: number;
   x: number;
   z: number;
-  /** 0 = Green, 1 = Yellow, 2 = Red */
   light: number;
+}
+
+export interface PedestrianSnapshotDto {
+  id: number;
+  x: number;
+  z: number;
+  yaw: number;
+  activity: number;
+  /** 0=OfficeWorker, 1=TechShipper, 2=NonLaVendor, 3=AoDai, 4=StreetYouth, 5=LocalResident */
+  archetype: number;
+}
+
+export interface SidewalkStallDto {
+  id: number;
+  x: number;
+  z: number;
+  shift: number;
+  is_open: boolean;
+}
+
+export interface CongestionSegmentDto {
+  x0: number;
+  z0: number;
+  x1: number;
+  z1: number;
+  intensity: number;
+}
+
+export interface RoadClosureZoneDto {
+  x: number;
+  z: number;
+  radius_m: number;
 }
 
 export interface TrafficMetricsDto {
@@ -172,6 +215,20 @@ export interface TrafficMetricsDto {
   bikes_in_through_alleys: number;
   avg_speed_kmh: number;
   rush_hour_mode: boolean;
+  signal_cycle_sec: number;
+  active_closures: number;
+}
+
+export interface UrbanLifeMetricsDto {
+  total_macro_citizens: number;
+  at_home: number;
+  commuting: number;
+  at_work_school: number;
+  sidewalk_dining: number;
+  park_leisure: number;
+  open_sidewalk_stalls: number;
+  active_pedestrians: number;
+  sheltering_npcs: number;
 }
 
 export interface TelemetryFrame {
@@ -182,9 +239,15 @@ export interface TelemetryFrame {
   day_index: number;
   time_scale: number;
   active_agents: number;
+  weather: WeatherStateDto;
   metrics: TrafficMetricsDto;
+  urban: UrbanLifeMetricsDto;
   vehicles: VehicleAgentDto[];
   signals: SignalSnapshotDto[];
+  pedestrians: PedestrianSnapshotDto[];
+  open_stalls: SidewalkStallDto[];
+  congestion_heatmap: CongestionSegmentDto[];
+  road_closures: RoadClosureZoneDto[];
 }
 
 export interface ProjectResponse {
@@ -205,6 +268,8 @@ export interface LayerVisibility {
   signals: boolean;
   nature: boolean;
   waterways: boolean;
+  npcsAndStalls: boolean;
+  congestionHeatmap: boolean;
 }
 
 export interface CameraFlyTarget {
@@ -215,4 +280,21 @@ export interface CameraFlyTarget {
   lookY: number;
   lookZ: number;
   nonce: number;
+}
+
+export interface PlayerHudTelemetry {
+  speedKmh: number;
+  x: number;
+  z: number;
+  headingDeg: number;
+  nitroPct: number;
+  nitroActive: boolean;
+}
+
+export interface TrafficViolationEvent {
+  type: "red_light" | "speeding";
+  pointsDeducted: number;
+  fineVnd: number;
+  title: string;
+  legalRef: string;
 }

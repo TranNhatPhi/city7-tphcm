@@ -1,9 +1,10 @@
-//! `navicity-server` — Rust Headless Urban Simulation Bridge (Phase 3/4/8 + V1a/V1b).
+//! `navicity-server` — Rust Headless Urban Simulation Bridge (Phase 3–9 + V1a/V1b).
 //!
 //! Pre-loads compiled real OpenStreetMap Ho Chi Minh City datasets (`v1a` and `v1b`) into RAM
-//! on the 128 GB Workstation, runs live graph-routed `SaigonTrafficSim` (1,500+ motorbikes/cars
-//! with real OSM Red/Yellow/Green traffic signals & alley spillover), and streams live snapshots
-//! at 20 Hz to the Next.js + Three.js Web Digital Twin (`apps/navicity-web`).
+//! on the 128 GB Workstation, runs live `SaigonTrafficSim` (graph-routed vehicles, live signals,
+//! road closures, congestion heatmap) + `SaigonUrbanSim` (tropical weather/wetness, 9.5M macro
+//! population, 24h sidewalk economy, 600–800 walking NPCs), and streams 20 Hz snapshots to
+//! `apps/navicity-web` (Next.js + Three.js).
 
 use std::{
     collections::HashMap,
@@ -34,20 +35,28 @@ use navicity_geo_pipeline::{
     geo_to_world, wgs84_to_utm48n,
 };
 use navicity_schema::decode_graph;
-use navicity_traffic::{SaigonTrafficSim, SignalSnapshot, TrafficMetrics, VehicleSnapshot};
+use navicity_traffic::{
+    CongestionSegment, RoadClosureZone, SaigonTrafficSim, SignalSnapshot, TrafficMetrics,
+    VehicleSnapshot,
+};
+use navicity_urban::{
+    PedestrianSnapshot, SaigonUrbanSim, SidewalkStall, UrbanLifeMetrics, WeatherMode, WeatherState,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
 
 struct LoadedArea {
     scene: Arc<SaigonWebScene>,
-    sim: RwLock<SaigonTrafficSim>,
+    traffic: RwLock<SaigonTrafficSim>,
+    urban: RwLock<SaigonUrbanSim>,
 }
 
 #[derive(Clone)]
 struct AppState {
     plan: ThreadPoolPlan,
     clock: Arc<RwLock<SimClock>>,
+    primary_area: String,
     active_area: Arc<RwLock<String>>,
     areas: Arc<HashMap<String, LoadedArea>>,
     telemetry_tx: broadcast::Sender<TelemetryFrame>,
@@ -58,7 +67,7 @@ struct LandmarkDto {
     id: String,
     name: String,
     district: String,
-    area_scope: &'static str, // "v1a" or "v1b"
+    area_scope: &'static str,
     lat: f64,
     lon: f64,
     x: f64,
@@ -99,9 +108,15 @@ struct TelemetryFrame {
     day_index: u32,
     time_scale: f32,
     active_agents: usize,
+    weather: WeatherState,
     metrics: TrafficMetrics,
+    urban: UrbanLifeMetrics,
     vehicles: Vec<VehicleSnapshot>,
     signals: Vec<SignalSnapshot>,
+    pedestrians: Vec<PedestrianSnapshot>,
+    open_stalls: Vec<SidewalkStall>,
+    congestion_heatmap: Vec<CongestionSegment>,
+    road_closures: Vec<RoadClosureZone>,
 }
 
 #[derive(Deserialize)]
@@ -111,7 +126,7 @@ struct SceneQuery {
 }
 
 fn default_area() -> String {
-    "v1a".to_string()
+    "v1b".to_string()
 }
 
 #[derive(Deserialize)]
@@ -155,6 +170,32 @@ struct SetAreaRequest {
 #[derive(Deserialize)]
 struct SetRushHourRequest {
     enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct SetWeatherRequest {
+    mode: WeatherMode,
+}
+
+#[derive(Deserialize)]
+struct SetSignalCycleRequest {
+    cycle_sec: f32,
+}
+
+#[derive(Deserialize)]
+struct RoadClosureRequest {
+    #[serde(default)]
+    clear_all: bool,
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    z: f64,
+    #[serde(default = "default_closure_radius")]
+    radius_m: f64,
+}
+
+fn default_closure_radius() -> f64 {
+    70.0
 }
 
 #[derive(Serialize)]
@@ -371,6 +412,8 @@ fn load_compiled_area(
     area_key: &str,
     dir: &Path,
     target_vehicles: usize,
+    target_npcs: usize,
+    macro_population: u32,
     all_landmarks: &[LandmarkDto],
     available_areas: &[String],
 ) -> Option<LoadedArea> {
@@ -383,14 +426,14 @@ fn load_compiled_area(
     let compiled_graph = decode_graph(&graph_bytes).ok()?;
 
     println!(
-        "Loaded area [{area_key}]: {} buildings, {} roads/alleys ({} Hẻm thông), {} parks, {} trees, {} signals -> spawning {} graph vehicles",
+        "Loaded area [{area_key}]: {} buildings, {} roads/alleys, {} parks, {} trees, {} signals -> {} vehicles + {} NPCs",
         export.buildings.len(),
         export.roads.len(),
-        export.report.through_alley_segments,
         export.parks.len(),
         export.trees.len(),
         export.traffic_signals.len(),
-        target_vehicles
+        target_vehicles,
+        target_npcs
     );
 
     let landmarks: Vec<LandmarkDto> = all_landmarks
@@ -417,10 +460,12 @@ fn load_compiled_area(
         traffic_signals: export.traffic_signals,
     });
 
-    let sim = SaigonTrafficSim::new(compiled_graph, target_vehicles, 0x5A16_2026);
+    let traffic = SaigonTrafficSim::new(compiled_graph.clone(), target_vehicles, 0x5A16_2026);
+    let urban = SaigonUrbanSim::new(compiled_graph, target_npcs, macro_population, 0x5A16_9999);
     Some(LoadedArea {
         scene,
-        sim: RwLock::new(sim),
+        traffic: RwLock::new(traffic),
+        urban: RwLock::new(urban),
     })
 }
 
@@ -428,7 +473,7 @@ async fn api_info(State(state): State<AppState>) -> Json<InfoResponse> {
     let mut keys: Vec<String> = state.areas.keys().cloned().collect();
     keys.sort();
     Json(InfoResponse {
-        engine: "NaviCity Rust Headless Platform (Phase 3/4/8)",
+        engine: "NaviCity Rust Headless Platform (Phase 3–9)",
         version: env!("CARGO_PKG_VERSION"),
         datum_name: "Chợ Bến Thành (UTM Zone 48N)",
         datum_lat: SAIGON_DATUM_LAT_DEG,
@@ -438,19 +483,23 @@ async fn api_info(State(state): State<AppState>) -> Json<InfoResponse> {
     })
 }
 
-async fn api_scene_v1a(State(state): State<AppState>) -> impl IntoResponse {
-    serve_area(&state, "v1a")
+async fn api_scene_v1a(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    serve_area(&state, &state.primary_area)
 }
 
 async fn api_scene_query(
     State(state): State<AppState>,
     Query(q): Query<SceneQuery>,
-) -> impl IntoResponse {
+) -> (StatusCode, Json<serde_json::Value>) {
     serve_area(&state, &q.area)
 }
 
 fn serve_area(state: &AppState, area: &str) -> (StatusCode, Json<serde_json::Value>) {
-    if let Some(loaded) = state.areas.get(area).or_else(|| state.areas.get("v1a")) {
+    if let Some(loaded) = state
+        .areas
+        .get(area)
+        .or_else(|| state.areas.get(&state.primary_area))
+    {
         (
             StatusCode::OK,
             Json(serde_json::to_value(&*loaded.scene).unwrap_or_default()),
@@ -551,13 +600,72 @@ async fn api_set_rush_hour(
     Json(req): Json<SetRushHourRequest>,
 ) -> impl IntoResponse {
     for loaded in state.areas.values() {
-        if let Ok(mut sim) = loaded.sim.write() {
+        if let Ok(mut sim) = loaded.traffic.write() {
             sim.rush_hour_mode = req.enabled;
         }
     }
     (
         StatusCode::OK,
         Json(serde_json::json!({ "rush_hour": req.enabled })),
+    )
+}
+
+async fn api_set_weather(
+    State(state): State<AppState>,
+    Json(req): Json<SetWeatherRequest>,
+) -> impl IntoResponse {
+    for loaded in state.areas.values() {
+        if let Ok(mut u) = loaded.urban.write() {
+            u.weather.mode = req.mode;
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "mode": req.mode })),
+    )
+}
+
+async fn api_set_signal_cycle(
+    State(state): State<AppState>,
+    Json(req): Json<SetSignalCycleRequest>,
+) -> impl IntoResponse {
+    let clamped = req.cycle_sec.clamp(20.0, 140.0);
+    for loaded in state.areas.values() {
+        if let Ok(mut sim) = loaded.traffic.write() {
+            sim.signal_cycle_sec = clamped;
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "cycle_sec": clamped })),
+    )
+}
+
+async fn api_road_closure(
+    State(state): State<AppState>,
+    Json(req): Json<RoadClosureRequest>,
+) -> impl IntoResponse {
+    let area_key = state
+        .active_area
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| state.primary_area.clone());
+    if let Some(loaded) = state.areas.get(&area_key)
+        && let Ok(mut sim) = loaded.traffic.write()
+    {
+        if req.clear_all {
+            sim.clear_closures();
+        } else {
+            sim.add_closure_zone(req.x, req.z, req.radius_m.clamp(20.0, 250.0));
+        }
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "active_closures": sim.closures().len() })),
+        );
+    }
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": "active area unavailable" })),
     )
 }
 
@@ -583,44 +691,38 @@ async fn main() {
     let plan = ThreadPoolPlan::detect();
     let all_landmarks = build_hero_landmarks();
 
-    // Detect which compiled Saigon datasets are available in data/compiled/
-    let mut available_areas = Vec::new();
-    if Path::new("data/compiled/v1a/city_export.json").exists() {
-        available_areas.push("v1a".to_string());
-    }
-    if Path::new("data/compiled/v1b/city_export.json").exists() {
-        available_areas.push("v1b".to_string());
-    }
+    // Pick and load ONLY the largest available compiled TP.HCM city dataset into RAM
+    let (primary_area, primary_dir, target_vehicles, target_npcs) =
+        if Path::new("data/compiled/v1b/city_export.json").exists() {
+            ("v1b".to_string(), Path::new("data/compiled/v1b"), 2_000, 800)
+        } else {
+            ("v1a".to_string(), Path::new("data/compiled/v1a"), 1_500, 550)
+        };
 
+    let available_areas = vec![primary_area.clone()];
     let mut areas_map = HashMap::new();
-    if let Some(v1a) = load_compiled_area(
-        "v1a",
-        Path::new("data/compiled/v1a"),
-        1_500,
+    if let Some(loaded) = load_compiled_area(
+        &primary_area,
+        primary_dir,
+        target_vehicles,
+        target_npcs,
+        plan.target_macro_citizens,
         &all_landmarks,
         &available_areas,
     ) {
-        areas_map.insert("v1a".to_string(), v1a);
-    }
-    if let Some(v1b) = load_compiled_area(
-        "v1b",
-        Path::new("data/compiled/v1b"),
-        2_000,
-        &all_landmarks,
-        &available_areas,
-    ) {
-        areas_map.insert("v1b".to_string(), v1b);
+        areas_map.insert(primary_area.clone(), loaded);
     }
 
     let areas = Arc::new(areas_map);
-    let active_area = Arc::new(RwLock::new("v1a".to_string()));
+    let active_area = Arc::new(RwLock::new(primary_area.clone()));
     let clock = Arc::new(RwLock::new(SimClock::default()));
     let (telemetry_tx, _) = broadcast::channel::<TelemetryFrame>(32);
 
-    // Background 60 Hz deterministic SaigonGraph Traffic & Signal loop -> 20 Hz WebSocket stream
+    // Background 60 Hz deterministic Traffic + Weather + NPC + Urban Economy loop -> 20 Hz WS
     let sim_clock = Arc::clone(&clock);
     let sim_areas = Arc::clone(&areas);
     let sim_active = Arc::clone(&active_area);
+    let sim_primary = primary_area.clone();
     let sim_tx = telemetry_tx.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(50));
@@ -646,19 +748,38 @@ async fn main() {
             let area_key = sim_active
                 .read()
                 .map(|g| g.clone())
-                .unwrap_or_else(|_| "v1a".to_string());
+                .unwrap_or_else(|_| sim_primary.clone());
 
-            let Some(loaded) = sim_areas.get(&area_key).or_else(|| sim_areas.get("v1a")) else {
+            let Some(loaded) = sim_areas
+                .get(&area_key)
+                .or_else(|| sim_areas.get(&sim_primary))
+            else {
                 continue;
             };
 
             let sim_dt = (0.05 * time_scale.min(6.0)).max(0.0);
-            let (vehicles, signals, metrics) = {
-                if let Ok(mut sim) = loaded.sim.write() {
+
+            // 1. Advance Tropical Weather, Sidewalk Economy & NPC Pedestrians
+            let (weather, pedestrians, open_stalls, urban) = {
+                if let Ok(mut u) = loaded.urban.write() {
+                    u.step(0.05_f32.max(sim_dt.min(0.25)), seconds_of_day);
+                    let (peds, stalls, metrics) = u.snapshot(seconds_of_day);
+                    (u.weather, peds, stalls, metrics)
+                } else {
+                    continue;
+                }
+            };
+
+            // 2. Advance Graph-Routed Traffic affected by Weather wetness & Road Closures
+            let (vehicles, signals, metrics, congestion_heatmap, road_closures) = {
+                if let Ok(mut t) = loaded.traffic.write() {
                     if sim_dt > 0.0 {
-                        sim.step(sim_dt, seconds_of_day);
+                        t.step(sim_dt, seconds_of_day, weather.road_wetness);
                     }
-                    sim.snapshot(seconds_of_day)
+                    let (v, s, m) = t.snapshot(seconds_of_day);
+                    let heat = t.congestion_heatmap(280);
+                    let closures = t.closures().to_vec();
+                    (v, s, m, heat, closures)
                 } else {
                     continue;
                 }
@@ -672,9 +793,15 @@ async fn main() {
                 day_index,
                 time_scale,
                 active_agents: vehicles.len(),
+                weather,
                 metrics,
+                urban,
                 vehicles,
                 signals,
+                pedestrians,
+                open_stalls,
+                congestion_heatmap,
+                road_closures,
             };
             let _ = sim_tx.send(frame);
         }
@@ -683,6 +810,7 @@ async fn main() {
     let state = AppState {
         plan,
         clock,
+        primary_area,
         active_area,
         areas,
         telemetry_tx,
@@ -702,6 +830,9 @@ async fn main() {
         .route("/api/sim/timeofday", post(api_set_time_of_day))
         .route("/api/sim/area", post(api_set_area))
         .route("/api/sim/rushhour", post(api_set_rush_hour))
+        .route("/api/sim/weather", post(api_set_weather))
+        .route("/api/sim/signal_cycle", post(api_set_signal_cycle))
+        .route("/api/sim/road_closure", post(api_road_closure))
         .route("/ws/telemetry", get(ws_telemetry))
         .layer(cors)
         .with_state(state);

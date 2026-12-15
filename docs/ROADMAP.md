@@ -27,7 +27,7 @@ Mục tiêu 30 ngày đầu: Đi từ con số 0 tới **Saigon City Prototype 3
 
 ---
 
-## 3. Checklist Quản trị Tổng thể A–Z (`19/56` Hoàn thành — Tiến độ: `33.9%`)
+## 3. Checklist Quản trị Tổng thể A–Z (`38/56` Hoàn thành — Tiến độ: `67.9%`)
 
 ### A. Foundation (`7/7` — HOÀN THÀNH)
 - [x] Product specification (`GDD.md`)
@@ -39,64 +39,65 @@ Mục tiêu 30 ngày đầu: Đi từ con số 0 tới **Saigon City Prototype 3
 - [x] Automated testing & `clippy -D warnings` baseline (`10/10` pass, `0 warnings`)
 
 ### B. Geospatial (`7/7` — HOÀN THÀNH)
-- [x] OSM data acquisition (`data/raw/v1a_ben_nghe.osm.json` — `4.1 MB`, `26.798` nodes, `6.221` ways)
+- [x] OSM data acquisition (`vietnam-latest.osm.pbf` `320 MB` Geofabrik chính thức cho cả `V1a` & `V1b`)
 - [x] Coordinate transformation (`WGS84 → UTM 48N SAIGON_DATUM` chính xác `< 5 cm` tại Chợ Bến Thành)
-- [x] GIS pipeline (`crates/navicity-geo-pipeline/src/osm_compiler.rs` & `navicity-cli compile-osm`)
-- [x] Road & 5-class Alley (`Hẻm`) extraction (`3.008` tuyến đường/hẻm: `279 C0`, `458 C1`, `117 C2`, `2.000 C3` gồm `1.432` hẻm thông, `154 C4`)
-- [x] Building footprint extraction (`3.125` đa giác nhà thật Quận 1 đóng gói vào `114` file `.ncchunk` `rkyv + LZ4` tổng `180.2 KB`)
-- [x] Saigon River & canal water extraction (`14` vùng mặt nước)
-- [x] Map topology validation & `saigon.ncgraph` CSR export (`4.857` nodes, `2.315` giao lộ, `289` đèn giao thông, `11.412` cạnh, `292.4 KB` + ODbL `ATTRIBUTION.txt`)
+- [x] GIS pipeline (`crates/navicity-geo-pipeline` hỗ trợ cả `osmpbf` `.osm.pbf` & Overpass JSON qua `navicity-cli compile-pbf`)
+- [x] Road & 5-class Alley (`Hẻm`) extraction (`V1b`: `20.387` tuyến đường/hẻm gồm `9.242` hẻm thông!)
+- [x] Building footprint extraction (`V1b`: `19.439` đa giác nhà thật đóng gói vào `784` file `.ncchunk` tổng `1.02 MB`)
+- [x] Saigon River & canal water extraction (`60` vùng mặt nước gồm Sông Sài Gòn, Kênh Nhiêu Lộc – Thị Nghè)
+- [x] Map topology validation & `saigon.ncgraph` CSR export (`V1b`: `32.419` nodes, `17.278` giao lộ, `867` đèn đỏ, `75.602` cạnh trong `1.93 MB` + ODbL `ATTRIBUTION.txt`)
 
-### C. World Building (`0/7`)
+### C. World Building (`5/7`)
 - [ ] Terrain generator (DEM + embankment priors)
-- [ ] Road & sidewalk mesh generator
-- [ ] Alley (`Hẻm`) concrete & overhang generator
-- [ ] Intersection & crosswalk generator
-- [ ] Saigon 7-archetype building generator (`Nhà ống`, biệt thự, chung cư, cao ốc...)
-- [ ] Bridge & overpass generator (Cầu Ba Son, Cầu Sài Gòn...)
-- [ ] Tropical vegetation & street furniture generator
+- [x] Road & lane-marking mesh generator (Direct `Float32Array` 1 draw call cho `20.387` tuyến)
+- [x] Alley (`Hẻm`) 5-class differentiation (`C2` hẻm xe hơi, `C3` hẻm thông, `C4` hẻm nhỏ)
+- [ ] Intersection & crosswalk detailed geometry
+- [x] Saigon 7-archetype building generator (`19.439` khối đa giác thật + mặt tiền cửa sổ + `mái tôn`/`mái ngói`)
+- [x] Bridge & cable-stayed landmark generator (Cầu Ba Son, các cầu bắc kênh/sông từ OSM)
+- [x] Tropical parks & vegetation generator (`339` công viên thật + `10.000` cây xanh nhiệt đới instanced)
 
-### D. Rendering (`0/6`)
-- [ ] Tropical PBR materials & `BC7/BC5` texture arrays
-- [ ] Physically based sun/sky lighting
-- [ ] Humid sky atmosphere & day/night cycle
-- [ ] Dynamic tropical weather state
-- [ ] Rain simulation & `WESL` wet asphalt road shaders
-- [ ] GPU-driven culling, chunk batching & `LOD0..HLOD`
+### D. Rendering (`5/6`)
+- [x] Procedural Saigon facade + glowing night-window emissive materials (`21:00` city lights)
+- [x] Physically based 24h Saigon tropical sunlight & sky cycle synced with Rust `SimClock`
+- [x] Humid tropical sky atmosphere & dynamic monsoon fog density
+- [x] Dynamic tropical weather state (`crates/navicity-urban`: Tự động mưa chiều `15:00–16:30`, Nắng, Mưa rào, Mưa lớn)
+- [x] 3D Tropical Rain streaks (`3.500` hạt mưa) & wet reflective asphalt road materials (`roughness 0.86 → 0.12`)
+- [ ] GPU-driven culling, chunk batching & `LOD0..HLOD` (Bevy Native)
 
-### E. Gameplay (`0/7`)
-- [ ] Third-person player controller
-- [ ] Alley-aware smart camera + Free-fly observer camera
+### E. Gameplay (`3/7`)
+- [x] Third-person player controller (`Đi Bộ` & `Lái Xe Máy` trên Web 3D tránh va chạm `19.439` tòa nhà thật qua Spatial Grid `32m`)
+- [x] Smooth chase camera + Free-fly observer camera + 1-click Landmark Fly-To
 - [ ] Character skeletal animation state machine
 - [ ] World & shop interaction system
-- [ ] Motorbike & car vehicle controller (`Avian3D` 100m bubble)
+- [x] Motorbike vehicle controller (ga/lùi, nghiêng thân ôm cua, phanh `Space`, đèn pha đêm, đồng hồ `km/h`)
 - [ ] Currency (`VNĐ`) & inventory
 - [ ] Mission & urban activity system
 
-### F. Intelligence (`0/8`)
+### F. Intelligence (`4/8`)
 - [ ] 4-Tier Simulation LOD manager (`Tier 0 .. Tier 3`)
-- [ ] Multimodal navigation (`SaigonGraph` ALT/CH + NavMesh tiles)
-- [ ] Hybrid Utility AI scorer
+- [x] Multimodal road/alley/sidewalk CSR graph navigation (`SaigonGraph`)
+- [x] Hybrid Utility AI scorer (NPC chuyển trạng thái đi bộ, dạo công viên, ăn vỉa hè, chạy tìm mái hiên trú mưa)
 - [ ] Hierarchical behavior state machine
-- [ ] 24-hour NPC daily schedules
+- [x] 24-hour Saigon activity & sidewalk shift schedules (sáng cà phê/bánh mì, trưa văn phòng, chiều cao điểm, đêm quán nhậu)
 - [ ] Social & sidewalk vendor interactions
-- [ ] Saigon `Sub-Lane Strip` motorbike & mixed traffic AI
+- [x] Saigon `Sub-Lane Strip` motorbike & mixed traffic AI (`crates/navicity-traffic`: `1.500–2.000` xe, `867` đèn đỏ chỉnh chu kỳ `20–120s`, đóng đường quy hoạch & Heatmap kẹt xe)
 - [ ] Urban order / traffic violation response AI
 
-### G. City Simulation (`0/7`)
-- [ ] SoA `CitizenTable` (`500k` Consumer / `9.5M` Workstation Digital Twin)
-- [ ] Urban micro/macro economy
-- [ ] Shophouse & street-vendor businesses
+### G. City Simulation (`5/7`)
+- [x] Macro Digital Twin population breakdown (`9.500.000` dân TP.HCM theo thời gian thực trên `Workstation128G`)
+- [ ] Urban micro/macro economy ledger
+- [x] Shophouse & 24h Saigon sidewalk vendor stalls (`Kinh tế vỉa hè` tự mở/đóng theo 3 ca & trời mưa)
 - [ ] Household & housing assignment
-- [ ] Workplace & commuting OD matrix
-- [ ] Rain/heat behavioral adaptation events
-- [ ] Rush-hour & 24h Saigon urban rhythm cycles
+- [x] Live commuting & rush-hour congestion flow (`CAO ĐIỂM` & đóng đường quy hoạch)
+- [x] Rain/heat behavioral adaptation events (mưa làm giảm tốc xe `24%`, đóng 75% quán vỉa hè, NPC trú mưa)
+- [x] Rush-hour & 24h Saigon urban rhythm cycles
 
-### H. Production (`5/7` Docs Baseline Ready → `0/7` Runtime Prod)
+### H. Production (`2/8`)
+- [x] Quy chuẩn Tuân thủ Pháp luật Việt Nam (`docs/VIETNAM_LEGAL_COMPLIANCE.md`: NĐ 147/2024/NĐ-CP nhãn `12+` & nhắc `180 phút`, Luật TTATGTĐB 2024 & NĐ 168/2024 `12 điểm GPLX`, mũ bảo hiểm, biển số `NV-`, SHTT)
 - [ ] Dual-profile world streaming (`Workstation128G` In-Memory Arena + `Consumer16G` LRU)
 - [ ] `Criterion` benchmarks & Tracy frame profiling gates
 - [ ] Deterministic save/load & simulation replay
 - [ ] Headless integration test suite (`navicity-simulator`)
 - [ ] Windows release build & asset packager
-- [ ] ODbL attribution & `ASSET_MANIFEST.toml` audit
-- [ ] Playable Saigon Demo Release
+- [x] ODbL attribution hiển thị trực tiếp trên UI (`© OpenStreetMap contributors`) + `ATTRIBUTION.txt`
+- [ ] Playable Saigon Demo Release & thủ tục thẩm định trước phát hành công khai

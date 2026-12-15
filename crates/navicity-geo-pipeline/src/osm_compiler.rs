@@ -586,7 +586,13 @@ fn compile_extracted_elements(
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|l| (1.0..=16.0).contains(l))
             .map(|l| l * 3.2);
-        let moto_allowed = tags.get("motorcycle").map(String::as_str) != Some("no");
+        // Park footpaths (`footway`/`path`/`pedestrian`) remain strictly pedestrian (`C4MicroAlley`)
+        // unless OSM explicitly tags `motorcycle=yes`, keeping motorbikes off Công viên 23/9 paths!
+        let moto_allowed = if matches!(highway, "footway" | "path" | "pedestrian") {
+            tags.get("motorcycle").map(String::as_str) == Some("yes")
+        } else {
+            tags.get("motorcycle").map(String::as_str) != Some("no")
+        };
 
         let rc = classify_saigon_road(
             highway,

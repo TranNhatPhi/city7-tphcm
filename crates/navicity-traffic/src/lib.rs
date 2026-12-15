@@ -98,6 +98,25 @@ pub struct SignalSnapshot {
     pub light: u8,
 }
 
+/// Congested road corridor segment for the live Urban Planning Traffic Heatmap.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct CongestionSegment {
+    pub x0: f64,
+    pub z0: f64,
+    pub x1: f64,
+    pub z1: f64,
+    /// `0.0` = free flow, `1.0` = severe Saigon gridlock.
+    pub intensity: f32,
+}
+
+/// Active urban-planner road closure zone (blocks all edges within `radius_m`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct RoadClosureZone {
+    pub x: f64,
+    pub z: f64,
+    pub radius_m: f64,
+}
+
 /// Aggregate urban traffic KPIs for the Digital Twin console.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct TrafficMetrics {
@@ -108,15 +127,21 @@ pub struct TrafficMetrics {
     pub bikes_in_through_alleys: usize,
     pub avg_speed_kmh: f32,
     pub rush_hour_mode: bool,
+    pub signal_cycle_sec: f32,
+    pub active_closures: usize,
 }
 
 /// Deterministic Saigon Graph Traffic & Signal Simulator.
 pub struct SaigonTrafficSim {
     graph: CompiledSaigonGraph,
+    edge_from: Vec<u32>,
     edge_occupancy: Vec<u16>,
+    closed_edges: Vec<bool>,
+    closures: Vec<RoadClosureZone>,
     signal_node_ids: Vec<u32>,
     vehicles: Vec<GraphVehicle>,
     pub rush_hour_mode: bool,
+    pub signal_cycle_sec: f32,
 }
 
 impl SaigonTrafficSim {
@@ -199,16 +224,55 @@ impl SaigonTrafficSim {
         }
 
         let edge_occupancy = vec![0u16; graph.edges.len()];
+        let closed_edges = vec![false; graph.edges.len()];
         Self {
             graph,
+            edge_from,
             edge_occupancy,
+            closed_edges,
+            closures: Vec::new(),
             signal_node_ids,
             vehicles,
             rush_hour_mode: false,
+            signal_cycle_sec: 60.0,
         }
     }
 
-    /// Evaluates the deterministic Saigon traffic signal phase (`60s` cycle) for a graph node.
+    /// Adds an urban-planning road closure zone blocking all edges within `radius_m` of `(x, z)`.
+    pub fn add_closure_zone(&mut self, x: f64, z: f64, radius_m: f64) {
+        self.closures.push(RoadClosureZone { x, z, radius_m });
+        self.rebuild_closed_edges();
+    }
+
+    /// Clears all active road closure zones and reopens every street & bridge.
+    pub fn clear_closures(&mut self) {
+        self.closures.clear();
+        self.closed_edges.fill(false);
+    }
+
+    /// Returns currently active planner road closure zones.
+    pub fn closures(&self) -> &[RoadClosureZone] {
+        &self.closures
+    }
+
+    fn rebuild_closed_edges(&mut self) {
+        self.closed_edges.fill(false);
+        for (e_idx, edge) in self.graph.edges.iter().enumerate() {
+            let a = self.graph.nodes[self.edge_from[e_idx] as usize];
+            let b = self.graph.nodes[edge.target_node as usize];
+            let mx = (a.x + b.x) * 0.5;
+            let mz = (a.z + b.z) * 0.5;
+            if self
+                .closures
+                .iter()
+                .any(|c| (mx - c.x).hypot(mz - c.z) <= c.radius_m)
+            {
+                self.closed_edges[e_idx] = true;
+            }
+        }
+    }
+
+    /// Evaluates the deterministic Saigon traffic signal phase (`signal_cycle_sec`) for a graph node.
     /// Returns `Green` for non-signalized intersections.
     #[inline]
     pub fn signal_light_for_node(&self, node_id: u32, seconds_of_day: f64) -> SignalLight {
@@ -218,19 +282,24 @@ impl SaigonTrafficSim {
         if !node.has_traffic_signal {
             return SignalLight::Green;
         }
-        let phase_offset = if node_id.is_multiple_of(2) { 0.0 } else { 30.0 };
-        let cycle_t = (seconds_of_day + phase_offset).rem_euclid(60.0);
-        if cycle_t < 26.0 {
+        let cycle = f64::from(self.signal_cycle_sec.clamp(20.0, 140.0));
+        let phase_offset = if node_id.is_multiple_of(2) {
+            0.0
+        } else {
+            cycle * 0.5
+        };
+        let cycle_t = (seconds_of_day + phase_offset).rem_euclid(cycle);
+        if cycle_t < cycle * 0.44 {
             SignalLight::Green
-        } else if cycle_t < 30.0 {
+        } else if cycle_t < cycle * 0.50 {
             SignalLight::Yellow
         } else {
             SignalLight::Red
         }
     }
 
-    /// Advances all vehicles on the CSR graph by `dt_sec` at simulated time `seconds_of_day`.
-    pub fn step(&mut self, dt_sec: f32, seconds_of_day: f64) {
+    /// Advances all vehicles on the CSR graph by `dt_sec`, accounting for `road_wetness (0..1)`.
+    pub fn step(&mut self, dt_sec: f32, seconds_of_day: f64, road_wetness: f32) {
         if self.graph.edges.is_empty() || dt_sec <= 0.0 {
             return;
         }
@@ -260,8 +329,9 @@ impl SaigonTrafficSim {
             let cap = ((edge.length_m / 9.0) * f32::from(edge.strip_count.max(1))).max(2.0);
             let density = (occ / cap).clamp(0.0, 1.5);
 
-            // Base target speed reduced smoothly by edge density (congestion)
-            let mut target_speed = v.kind.desired_speed_mps().min(edge.speed_limit_mps);
+            // Base target speed reduced smoothly by congestion AND wet tropical rain roads!
+            let rain_drag = 1.0 - road_wetness.clamp(0.0, 1.0) * 0.24;
+            let mut target_speed = v.kind.desired_speed_mps().min(edge.speed_limit_mps) * rain_drag;
             let congestion_factor = (1.0 - density * if rush_boost { 0.72 } else { 0.45 }).max(0.18);
             target_speed *= congestion_factor;
 
@@ -311,7 +381,10 @@ impl SaigonTrafficSim {
 
                 for e_idx in start..end {
                     let cand = self.graph.edges[e_idx];
-                    if cand.road_class > v.kind.max_road_class() || cand.length_m < 1.0 {
+                    if cand.road_class > v.kind.max_road_class()
+                        || cand.length_m < 1.0
+                        || self.closed_edges[e_idx]
+                    {
                         continue;
                     }
                     let is_uturn = cand.target_node == prev_from;
@@ -395,6 +468,8 @@ impl SaigonTrafficSim {
         let mut metrics = TrafficMetrics {
             active_vehicles: self.vehicles.len(),
             rush_hour_mode: self.rush_hour_mode,
+            signal_cycle_sec: self.signal_cycle_sec,
+            active_closures: self.closures.len(),
             ..Default::default()
         };
         let mut speed_sum_kmh = 0.0_f32;
@@ -465,6 +540,44 @@ impl SaigonTrafficSim {
             .collect();
 
         (out_vehicles, signals, metrics)
+    }
+    /// Exports the top congested road corridors for the live Urban Planning Heatmap overlay.
+    pub fn congestion_heatmap(&self, max_segments: usize) -> Vec<CongestionSegment> {
+        let mut ranked: Vec<(usize, f32)> = self
+            .edge_occupancy
+            .iter()
+            .enumerate()
+            .filter_map(|(e_idx, &occ)| {
+                if occ == 0 {
+                    return None;
+                }
+                let edge = self.graph.edges[e_idx];
+                if edge.length_m < 8.0 {
+                    return None;
+                }
+                let cap = ((edge.length_m / 10.0) * f32::from(edge.strip_count.max(1))).max(2.0);
+                let intensity = ((f32::from(occ) / cap) * 1.8).clamp(0.15, 1.0);
+                Some((e_idx, intensity))
+            })
+            .collect();
+
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        ranked
+            .into_iter()
+            .take(max_segments)
+            .map(|(e_idx, intensity)| {
+                let edge = self.graph.edges[e_idx];
+                let a = self.graph.nodes[self.edge_from[e_idx] as usize];
+                let b = self.graph.nodes[edge.target_node as usize];
+                CongestionSegment {
+                    x0: a.x,
+                    z0: a.z,
+                    x1: b.x,
+                    z1: b.z,
+                    intensity,
+                }
+            })
+            .collect()
     }
 }
 
@@ -578,7 +691,7 @@ mod tests {
 
         // Node 1 has phase_offset = 30s -> at t = 10s, cycle_t = 40s (RED!)
         for _ in 0..120 {
-            sim.step(0.05, 10.0);
+            sim.step(0.05, 10.0, 0.0);
         }
         let (vehicles, signals, _metrics) = sim.snapshot(10.0);
         assert_eq!(signals.len(), 1);

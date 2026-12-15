@@ -3,43 +3,212 @@
 import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import {
+  createSaigonPlayerRig,
+  type CharacterId,
+  type SaigonPlayerRig,
+} from "./SaigonCharacterRig";
+import {
+  createSaigonCarGarageRig,
+  SAIGON_VEHICLE_SPECS,
+  type SaigonCarRig,
+} from "./SaigonVehicleGarage";
 import type {
   BuildingFootprintDto,
   CameraFlyTarget,
+  CongestionSegmentDto,
+  ControlMode,
   LayerVisibility,
   LandmarkDto,
   ParkPolygonDto,
+  PedestrianSnapshotDto,
+  PlayerHudTelemetry,
   RoadClass,
+  RoadClosureZoneDto,
   RoadSegmentDto,
   SaigonWebScene,
+  SidewalkStallDto,
   SignalSnapshotDto,
+  TrafficViolationEvent,
   TreePointDto,
   VehicleAgentDto,
+  VehicleId,
+  WeatherStateDto,
 } from "@/types/navicity";
 
 interface SaigonViewport3DProps {
   sceneData: SaigonWebScene | null;
   vehiclesRef: React.MutableRefObject<VehicleAgentDto[]>;
   signalsRef: React.MutableRefObject<SignalSnapshotDto[]>;
+  pedestriansRef: React.MutableRefObject<PedestrianSnapshotDto[]>;
+  stallsRef: React.MutableRefObject<SidewalkStallDto[]>;
+  heatmapRef: React.MutableRefObject<CongestionSegmentDto[]>;
+  closuresRef: React.MutableRefObject<RoadClosureZoneDto[]>;
+  weatherRef: React.MutableRefObject<WeatherStateDto>;
   secondsOfDayRef: React.MutableRefObject<number>;
   layers: LayerVisibility;
+  controlMode: ControlMode;
+  characterId: CharacterId;
+  customGlbUrl: string | null;
+  vehicleId: VehicleId;
+  speedLimiterVn: boolean;
+  licenseSuspended: boolean;
+  closureToolActive: boolean;
   flyTarget: CameraFlyTarget | null;
   onFpsSample: (fps: number) => void;
+  onPlayerTelemetry: (t: PlayerHudTelemetry) => void;
+  onTrafficViolation: (ev: TrafficViolationEvent) => void;
   onSelectPoint: (pt: { x: number; z: number; cx: number; cz: number }) => void;
+  onPlaceRoadClosure: (x: number, z: number) => void;
 }
 
 const ROAD_COLORS: Record<RoadClass, number> = {
-  C0Arterial: 0x3b485c,
-  C1UrbanStreet: 0x4b5b72,
-  C2CarAlley: 0x0ea5e9,
-  C3BikeAlley: 0xf59e0b,
-  C4MicroAlley: 0xa855f7,
+  C0Arterial: 0x334155, // Major Saigon asphalt boulevard
+  C1UrbanStreet: 0x3f4e63, // Urban asphalt street
+  C2CarAlley: 0x526071, // Wide concrete/asphalt car alley (Hẻm xe hơi)
+  C3BikeAlley: 0x6b675f, // Warm Saigon concrete motorbike alley (Hẻm thông)
+  C4MicroAlley: 0x8792a2, // Clean pedestrian / park walkway stone
 };
 
+interface BuildingPolyCollider {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  ring: [number, number][];
+}
+
+function pointInRing(px: number, pz: number, ring: [number, number][]): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, zi] = ring[i];
+    const [xj, zj] = ring[j];
+    const intersect = zi > pz !== zj > pz && px < ((xj - xi) * (pz - zi)) / (zj - zi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function distSqPointToSegment(
+  px: number,
+  pz: number,
+  x0: number,
+  z0: number,
+  x1: number,
+  z1: number
+): number {
+  const dx = x1 - x0;
+  const dz = z1 - z0;
+  const lenSq = dx * dx + dz * dz;
+  if (lenSq < 1e-8) return (px - x0) * (px - x0) + (pz - z0) * (pz - z0);
+  const t = Math.max(0, Math.min(1, ((px - x0) * dx + (pz - z0) * dz) / lenSq));
+  const cx = x0 + t * dx;
+  const cz = z0 + t * dz;
+  return (px - cx) * (px - cx) + (pz - cz) * (pz - cz);
+}
+
 /**
- * Generates procedural Saigon facade diffuse & glowing night-window emissive textures
- * on an offscreen Canvas (tiled cleanly by 3.3m floor height & 12m facade bays).
+ * Fast 32m broadphase spatial hash + EXACT narrowphase 2D polygon collision.
+ * Eliminates invisible AABB corners on angled Saigon buildings (like Chợ Bến Thành)
+ * so motorbikes ride cleanly right alongside real walls & through narrow diagonal hẻm!
  */
+class BuildingColliderGrid {
+  private cells = new Map<string, BuildingPolyCollider[]>();
+  private cellSize = 32;
+
+  constructor(buildings: BuildingFootprintDto[]) {
+    for (let i = 0; i < buildings.length; i++) {
+      const ring = buildings[i].ring_xz;
+      if (ring.length < 3) continue;
+      let minX = Infinity,
+        maxX = -Infinity,
+        minZ = Infinity,
+        maxZ = -Infinity;
+      for (let j = 0; j < ring.length; j++) {
+        const [x, z] = ring[j];
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+      const poly: BuildingPolyCollider = { minX, maxX, minZ, maxZ, ring };
+      const cx0 = Math.floor(minX / this.cellSize);
+      const cx1 = Math.floor(maxX / this.cellSize);
+      const cz0 = Math.floor(minZ / this.cellSize);
+      const cz1 = Math.floor(maxZ / this.cellSize);
+      for (let cx = cx0; cx <= cx1; cx++) {
+        for (let cz = cz0; cz <= cz1; cz++) {
+          const key = `${cx},${cz}`;
+          let arr = this.cells.get(key);
+          if (!arr) {
+            arr = [];
+            this.cells.set(key, arr);
+          }
+          arr.push(poly);
+        }
+      }
+    }
+  }
+
+  collides(x: number, z: number, radius: number): boolean {
+    const cx = Math.floor(x / this.cellSize);
+    const cz = Math.floor(z / this.cellSize);
+    const rSq = radius * radius;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const arr = this.cells.get(`${cx + dx},${cz + dz}`);
+        if (!arr) continue;
+        for (let i = 0; i < arr.length; i++) {
+          const b = arr[i];
+          if (
+            x + radius < b.minX ||
+            x - radius > b.maxX ||
+            z + radius < b.minZ ||
+            z - radius > b.maxZ
+          ) {
+            continue;
+          }
+          if (pointInRing(x, z, b.ring)) return true;
+          const ring = b.ring;
+          for (let j = 0; j < ring.length; j++) {
+            const [x0, z0] = ring[j];
+            const [x1, z1] = ring[(j + 1) % ring.length];
+            if (distSqPointToSegment(x, z, x0, z0, x1, z1) < rSq) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+}
+
+/** Finds a guaranteed collision-free road centerline near Ben Thanh Market to spawn the player. */
+function findSafeRoadSpawn(
+  roads: RoadSegmentDto[],
+  colliders: BuildingColliderGrid
+): { x: number; z: number; yaw: number } {
+  let best = { x: 85, z: 45, yaw: 0.72, dist: Infinity };
+  for (let i = 0; i < roads.length; i++) {
+    const r = roads[i];
+    if (r.is_bridge || (r.road_class !== "C0Arterial" && r.road_class !== "C1UrbanStreet")) {
+      continue;
+    }
+    for (let j = 0; j < r.points_xz.length - 1; j++) {
+      const [x0, z0] = r.points_xz[j];
+      const [x1, z1] = r.points_xz[j + 1];
+      const mx = (x0 + x1) * 0.5;
+      const mz = (z0 + z1) * 0.5;
+      const d = Math.hypot(mx - 60, mz - 20);
+      if (d < best.dist && !colliders.collides(mx, mz, 2.5)) {
+        best = { x: mx, z: mz, yaw: Math.atan2(x1 - x0, z1 - z0), dist: d };
+      }
+    }
+  }
+  return { x: best.x, z: best.z, yaw: best.yaw };
+}
+
 function createSaigonFacadeTextures(): {
   diffuse: THREE.CanvasTexture;
   emissive: THREE.CanvasTexture;
@@ -55,14 +224,11 @@ function createSaigonFacadeTextures(): {
   emCanvas.height = size;
   const ectx = emCanvas.getContext("2d")!;
 
-  // Base neutral light plaster/glass (multiplied by per-building vertexColor!)
   dctx.fillStyle = "#e5e7eb";
   dctx.fillRect(0, 0, size, size);
-
   ectx.fillStyle = "#000000";
   ectx.fillRect(0, 0, size, size);
 
-  // 4 floors vertically x 4 window bays horizontally per tile (13.2m high x 12m wide)
   const rows = 4;
   const cols = 4;
   const cellH = size / rows;
@@ -75,25 +241,19 @@ function createSaigonFacadeTextures(): {
   };
 
   for (let r = 0; r < rows; r++) {
-    // Horizontal floor slab / balcony ledge shadow
     dctx.fillStyle = "rgba(30, 41, 59, 0.22)";
     dctx.fillRect(0, r * cellH, size, 6);
-
     for (let c = 0; c < cols; c++) {
       const wx = c * cellW + 9;
       const wy = r * cellH + 13;
       const ww = cellW - 18;
       const wh = cellH - 24;
 
-      // Subtle dark reflective window pane in daylight
       dctx.fillStyle = "rgba(22, 34, 52, 0.56)";
       dctx.fillRect(wx, wy, ww, wh);
-
-      // Subtle vertical mullion highlight
       dctx.fillStyle = "rgba(255, 255, 255, 0.14)";
       dctx.fillRect(wx + ww * 0.48, wy, 2, wh);
 
-      // Night window illumination (warm Saigon residential gold + cool office cyan)
       const p = rand();
       if (p > 0.34) {
         ectx.fillStyle = p > 0.78 ? "#7dd3fc" : p > 0.52 ? "#ffd479" : "#fbbf24";
@@ -116,12 +276,6 @@ function createSaigonFacadeTextures(): {
   return { diffuse, emissive };
 }
 
-/**
- * Direct ultra-fast `Float32Array` prism builder for 3,000 to 40,000+ real OSM buildings.
- * Produces TWO GPU draw calls total:
- *  - `wallsMesh`: Facade walls with true metric UVs + glowing night-window `emissiveMap`
- *  - `roofsMesh`: Distinct Saigon rooftops (`mái tôn`, `mái ngói`, concrete tower slabs)
- */
 function buildFastSaigonBuildings(
   buildings: BuildingFootprintDto[],
   landmarks: LandmarkDto[],
@@ -131,12 +285,10 @@ function buildFastSaigonBuildings(
     (l) => l.id === "bitexco" || l.id === "landmark-81" || l.id === "ba-son-bridge"
   );
 
-  // Dynamic growable JS arrays packed once into Float32Arrays (runs < 250ms even for 30,000 buildings)
   const wPos: number[] = [];
   const wNorm: number[] = [];
   const wUv: number[] = [];
   const wCol: number[] = [];
-
   const rPos: number[] = [];
   const rNorm: number[] = [];
   const rCol: number[] = [];
@@ -151,7 +303,6 @@ function buildFastSaigonBuildings(
     const n = ring.length;
     if (n < 3) continue;
 
-    // Avoid colliding with custom Bitexco / Landmark 81 / Ba Son pylon silhouettes
     let skip = false;
     for (let h = 0; h < heroSkip.length; h++) {
       const hm = heroSkip[h];
@@ -163,12 +314,9 @@ function buildFastSaigonBuildings(
     if (skip) continue;
 
     wallColor.set(b.color_hex);
-    const boost = Math.min(0.1, b.height_m * 0.001);
-    wallColor.offsetHSL(0, 0, boost);
-
+    wallColor.offsetHSL(0, 0, Math.min(0.1, b.height_m * 0.001));
     roofColor.set(b.roof_hex || b.color_hex);
 
-    // Ensure counter-clockwise winding in (x, -z) for consistent outward wall normals
     let signedArea = 0;
     for (let j = 0; j < n; j++) {
       const [x0, z0] = ring[j];
@@ -177,14 +325,13 @@ function buildFastSaigonBuildings(
     }
     const ccw = signedArea >= 0;
 
-    // 1. Extrude vertical facade wall quads with metric UVs (1 tile = 12m wide x 13.2m = 4 floors)
     let perim = 0;
     const h = b.height_m;
     const vTop = h / 13.2;
 
     for (let j = 0; j < n; j++) {
       const i0 = ccw ? j : n - 1 - j;
-      const i1 = ccw ? (j + 1) % n : (n - 1 - ((j + 1) % n));
+      const i1 = ccw ? (j + 1) % n : n - 1 - ((j + 1) % n);
       const [x0, z0] = ring[i0];
       const [x1, z1] = ring[i1];
       const dx = x1 - x0;
@@ -192,16 +339,12 @@ function buildFastSaigonBuildings(
       const segLen = Math.hypot(dx, dz);
       if (segLen < 0.2) continue;
 
-      // Outward normal for CCW ring in (x, -z) -> (dz, 0, -dx) normalized
       const nx = -dz / segLen;
       const nz = dx / segLen;
-
       const u0 = perim / 12.0;
       perim += segLen;
       const u1 = perim / 12.0;
 
-      // Triangle 1: (x0,0,z0) -> (x1,0,z1) -> (x1,h,z1)
-      // Triangle 2: (x0,0,z0) -> (x1,h,z1) -> (x0,h,z0)
       wPos.push(
         x0, 0, z0, x1, 0, z1, x1, h, z1,
         x0, 0, z0, x1, h, z1, x0, h, z0
@@ -211,12 +354,9 @@ function buildFastSaigonBuildings(
         nx, 0, nz, nx, 0, nz, nx, 0, nz
       );
       wUv.push(u0, 0, u1, 0, u1, vTop, u0, 0, u1, vTop, u0, vTop);
-      for (let k = 0; k < 6; k++) {
-        wCol.push(wallColor.r, wallColor.g, wallColor.b);
-      }
+      for (let k = 0; k < 6; k++) wCol.push(wallColor.r, wallColor.g, wallColor.b);
     }
 
-    // 2. Triangulate authentic rooftop cap (mái tôn / mái ngói / concrete slab)
     contour.length = 0;
     for (let j = 0; j < n; j++) {
       const idx = ccw ? j : n - 1 - j;
@@ -225,10 +365,9 @@ function buildFastSaigonBuildings(
     const faces = THREE.ShapeUtils.triangulateShape(contour, []);
     for (let f = 0; f < faces.length; f++) {
       const [a, bIdx, c] = faces[f];
-      const pa = contour[a];
-      const pb = contour[bIdx];
-      const pc = contour[c];
-      // Map (x, -z) back to (x, h, z) facing +Y
+      const pa = contour[a],
+        pb = contour[bIdx],
+        pc = contour[c];
       rPos.push(pa.x, h, -pa.y, pb.x, h, -pb.y, pc.x, h, -pc.y);
       rNorm.push(0, 1, 0, 0, 1, 0, 0, 1, 0);
       rCol.push(
@@ -253,7 +392,7 @@ function buildFastSaigonBuildings(
     map: facadeTex.diffuse,
     emissive: new THREE.Color(0xffffff),
     emissiveMap: facadeTex.emissive,
-    emissiveIntensity: 0.0, // Driven smoothly by Rust SimClock (glows brightly at night!)
+    emissiveIntensity: 0.0,
     roughness: 0.72,
     metalness: 0.18,
   });
@@ -267,23 +406,19 @@ function buildFastSaigonBuildings(
   roofGeo.setAttribute("color", new THREE.Float32BufferAttribute(rCol, 3));
   roofGeo.computeBoundingSphere();
 
-  const roofMat = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    roughness: 0.84,
-    metalness: 0.14,
-  });
-  const roofsMesh = new THREE.Mesh(roofGeo, roofMat);
+  const roofsMesh = new THREE.Mesh(
+    roofGeo,
+    new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.84, metalness: 0.14 })
+  );
   roofsMesh.castShadow = true;
   roofsMesh.receiveShadow = true;
 
   return { wallsMesh, roofsMesh, wallMat };
 }
 
-/**
- * Direct `Float32Array` road & alley ribbon builder (1 draw call for up to 20,000 segments +
- * white dashed center lane markings on major C0/C1 boulevards!).
- */
-function buildFastRoadsMesh(roads: RoadSegmentDto[]): THREE.Mesh | null {
+function buildFastRoadsMesh(
+  roads: RoadSegmentDto[]
+): { mesh: THREE.Mesh; mat: THREE.MeshStandardMaterial } | null {
   const pos: number[] = [];
   const norm: number[] = [];
   const col: number[] = [];
@@ -325,7 +460,9 @@ function buildFastRoadsMesh(roads: RoadSegmentDto[]): THREE.Mesh | null {
           ? 0.36
           : road.road_class === "C2CarAlley"
             ? 0.31
-            : 0.26;
+            : road.road_class === "C3BikeAlley"
+              ? 0.27
+              : 0.23;
     const halfW = Math.max(0.75, road.width_m * 0.44);
     c.setHex(ROAD_COLORS[road.road_class] ?? 0x475569);
 
@@ -333,8 +470,6 @@ function buildFastRoadsMesh(roads: RoadSegmentDto[]): THREE.Mesh | null {
       const [x0, z0] = pts[j];
       const [x1, z1] = pts[j + 1];
       pushQuad(x0, z0, x1, z1, halfW, y, c);
-
-      // Subtle white center-line lane marking on C0/C1 boulevards
       if (road.road_class === "C0Arterial" || road.road_class === "C1UrbanStreet") {
         pushQuad(x0, z0, x1, z1, 0.22, y + 0.04, stripeCol);
       }
@@ -350,16 +485,15 @@ function buildFastRoadsMesh(roads: RoadSegmentDto[]): THREE.Mesh | null {
 
   const mat = new THREE.MeshStandardMaterial({
     vertexColors: true,
-    roughness: 0.86,
-    metalness: 0.05,
+    roughness: 0.86, // Dynamically drops to 0.12 when road_wetness -> 1.0!
+    metalness: 0.06,
     side: THREE.DoubleSide,
   });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.receiveShadow = true;
-  return mesh;
+  return { mesh, mat };
 }
 
-/** Builds all extracted OSM parks & green spaces into 1 single tropical grass mesh. */
 function buildFastParksMesh(parks: ParkPolygonDto[]): THREE.Mesh | null {
   const pos: number[] = [];
   const norm: number[] = [];
@@ -390,17 +524,14 @@ function buildFastParksMesh(parks: ParkPolygonDto[]): THREE.Mesh | null {
   geo.setAttribute("normal", new THREE.Float32BufferAttribute(norm, 3));
   geo.computeBoundingSphere();
 
-  const mat = new THREE.MeshStandardMaterial({
-    color: 0x2d6a42,
-    roughness: 0.94,
-    side: THREE.DoubleSide,
-  });
-  const mesh = new THREE.Mesh(geo, mat);
+  const mesh = new THREE.Mesh(
+    geo,
+    new THREE.MeshStandardMaterial({ color: 0x2d6a42, roughness: 0.94, side: THREE.DoubleSide })
+  );
   mesh.receiveShadow = true;
   return mesh;
 }
 
-/** Renders up to 10,000 Saigon tropical trees in 2 GPU draw calls (`trunks` + `canopies`). */
 function buildInstancedTreesGroup(trees: TreePointDto[]): THREE.Group {
   const group = new THREE.Group();
   if (trees.length === 0) return group;
@@ -454,26 +585,28 @@ function buildHeroLandmarkGroup(lm: LandmarkDto): THREE.Group {
   group.position.set(lm.x, 0, lm.z);
 
   if (lm.id === "bitexco") {
-    const towerMat = new THREE.MeshStandardMaterial({
-      color: 0x4da6d6,
-      metalness: 0.6,
-      roughness: 0.18,
-      emissive: 0x0e3a5c,
-      emissiveIntensity: 0.55,
-    });
-    const body = new THREE.Mesh(new THREE.CylinderGeometry(15, 24, lm.height_m, 16), towerMat);
+    const body = new THREE.Mesh(
+      new THREE.CylinderGeometry(15, 24, lm.height_m, 16),
+      new THREE.MeshStandardMaterial({
+        color: 0x4da6d6,
+        metalness: 0.6,
+        roughness: 0.18,
+        emissive: 0x0e3a5c,
+        emissiveIntensity: 0.55,
+      })
+    );
     body.position.y = lm.height_m * 0.5;
     body.castShadow = true;
     group.add(body);
 
-    const helipadArm = new THREE.Mesh(
+    const arm = new THREE.Mesh(
       new THREE.BoxGeometry(24, 3, 14),
       new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.6, roughness: 0.3 })
     );
-    helipadArm.position.set(18, 191, 0);
-    group.add(helipadArm);
+    arm.position.set(18, 191, 0);
+    group.add(arm);
 
-    const helipadDisc = new THREE.Mesh(
+    const disc = new THREE.Mesh(
       new THREE.CylinderGeometry(11, 11, 2.2, 24),
       new THREE.MeshStandardMaterial({
         color: 0xe2e8f0,
@@ -483,8 +616,8 @@ function buildHeroLandmarkGroup(lm: LandmarkDto): THREE.Group {
         emissiveIntensity: 0.35,
       })
     );
-    helipadDisc.position.set(28, 192.5, 0);
-    group.add(helipadDisc);
+    disc.position.set(28, 192.5, 0);
+    group.add(disc);
   } else if (lm.id === "landmark-81") {
     const glassMat = new THREE.MeshStandardMaterial({
       color: 0x7dd3fc,
@@ -507,11 +640,7 @@ function buildHeroLandmarkGroup(lm: LandmarkDto): THREE.Group {
     }
     const spire = new THREE.Mesh(
       new THREE.CylinderGeometry(0.6, 3.2, 60, 8),
-      new THREE.MeshStandardMaterial({
-        color: 0xf8fafc,
-        emissive: 0x38bdf8,
-        emissiveIntensity: 0.85,
-      })
+      new THREE.MeshStandardMaterial({ color: 0xf8fafc, emissive: 0x38bdf8, emissiveIntensity: 0.85 })
     );
     spire.position.y = 431;
     group.add(spire);
@@ -563,7 +692,6 @@ function buildHeroLandmarkGroup(lm: LandmarkDto): THREE.Group {
   ring.rotation.x = -Math.PI / 2;
   ring.position.y = 1.2;
   group.add(ring);
-
   return group;
 }
 
@@ -571,15 +699,71 @@ export default function SaigonViewport3D({
   sceneData,
   vehiclesRef,
   signalsRef,
+  pedestriansRef,
+  stallsRef,
+  heatmapRef,
+  closuresRef,
+  weatherRef,
   secondsOfDayRef,
   layers,
+  controlMode,
+  characterId,
+  customGlbUrl,
+  vehicleId,
+  speedLimiterVn,
+  licenseSuspended,
+  closureToolActive,
   flyTarget,
   onFpsSample,
+  onPlayerTelemetry,
+  onTrafficViolation,
   onSelectPoint,
+  onPlaceRoadClosure,
 }: SaigonViewport3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const layersRef = useRef(layers);
   layersRef.current = layers;
+
+  const controlModeRef = useRef(controlMode);
+  controlModeRef.current = controlMode;
+
+  const characterIdRef = useRef<CharacterId>(characterId);
+  characterIdRef.current = characterId;
+  const playerRigRef = useRef<SaigonPlayerRig | null>(null);
+
+  const vehicleIdRef = useRef<VehicleId>(vehicleId);
+  vehicleIdRef.current = vehicleId;
+  const carGarageRef = useRef<SaigonCarRig | null>(null);
+
+  const speedLimiterRef = useRef(speedLimiterVn);
+  speedLimiterRef.current = speedLimiterVn;
+  const licenseSuspendedRef = useRef(licenseSuspended);
+  licenseSuspendedRef.current = licenseSuspended;
+  const onViolationRef = useRef(onTrafficViolation);
+  onViolationRef.current = onTrafficViolation;
+
+  const closureToolRef = useRef(closureToolActive);
+  closureToolRef.current = closureToolActive;
+
+  // Instantly swap 3D character outfit & motorbike color when user picks Minh / Khang / Long
+  useEffect(() => {
+    playerRigRef.current?.applyProfile(characterId);
+  }, [characterId]);
+
+  useEffect(() => {
+    if (!playerRigRef.current) return;
+    if (customGlbUrl) {
+      playerRigRef.current.loadCustomGlb(customGlbUrl).catch(() => {
+        playerRigRef.current?.clearCustomGlb();
+      });
+    } else {
+      playerRigRef.current.clearCustomGlb();
+    }
+  }, [customGlbUrl]);
+
+  useEffect(() => {
+    carGarageRef.current?.setActiveCar(vehicleId);
+  }, [vehicleId]);
 
   const groupsRef = useRef<{
     chunkGrid?: THREE.Group;
@@ -589,6 +773,8 @@ export default function SaigonViewport3D({
     waterways?: THREE.Group;
     traffic?: THREE.Group;
     signals?: THREE.Group;
+    npcs?: THREE.Group;
+    heatmap?: THREE.Group;
   }>({});
 
   const flyAnimRef = useRef<{
@@ -602,6 +788,14 @@ export default function SaigonViewport3D({
 
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
+  const playerStateRef = useRef({
+    x: 42, // Starts right on Le Loi Boulevard next to Ben Thanh Market!
+    z: -48,
+    yaw: 0.72,
+    speed: 0,
+    lean: 0,
+    nitro: 100,
+  });
 
   useEffect(() => {
     if (!flyTarget || !cameraRef.current || !controlsRef.current) return;
@@ -624,6 +818,8 @@ export default function SaigonViewport3D({
     if (g.waterways) g.waterways.visible = layers.waterways;
     if (g.traffic) g.traffic.visible = layers.traffic;
     if (g.signals) g.signals.visible = layers.signals;
+    if (g.npcs) g.npcs.visible = layers.npcsAndStalls;
+    if (g.heatmap) g.heatmap.visible = layers.congestionHeatmap;
   }, [layers]);
 
   useEffect(() => {
@@ -637,7 +833,7 @@ export default function SaigonViewport3D({
     scene.background = new THREE.Color(0x8ec5ea);
     scene.fog = new THREE.FogExp2(0x9ecae8, 0.00012);
 
-    const camera = new THREE.PerspectiveCamera(52, width / height, 1.5, 22000);
+    const camera = new THREE.PerspectiveCamera(52, width / height, 0.8, 22000);
     camera.position.set(-280, 320, 480);
     cameraRef.current = camera;
 
@@ -658,13 +854,12 @@ export default function SaigonViewport3D({
     controls.enableDamping = true;
     controls.dampingFactor = 0.07;
     controls.maxPolarAngle = Math.PI * 0.485;
-    controls.minDistance = 20;
+    controls.minDistance = 8;
     controls.maxDistance = 8500;
     controls.target.set(360, 18, -220);
     controls.update();
     controlsRef.current = controls;
 
-    // Tropical Saigon lighting rig synced to Rust SimClock
     const hemiLight = new THREE.HemisphereLight(0xcbe8ff, 0x475569, 0.95);
     scene.add(hemiLight);
 
@@ -682,7 +877,6 @@ export default function SaigonViewport3D({
     sunLight.shadow.bias = -0.0005;
     scene.add(sunLight);
 
-    // Brighter warm-slate Saigon urban ground base (adapts cleanly from day to night)
     const groundMat = new THREE.MeshStandardMaterial({
       color: 0x333c48,
       roughness: 0.92,
@@ -695,7 +889,7 @@ export default function SaigonViewport3D({
     scene.add(groundMesh);
 
     const chunkGridGroup = new THREE.Group();
-    const grid = new THREE.GridHelper(10240, 40, 0x38bdf8, 0x475569); // 256m x 256m UTM chunks!
+    const grid = new THREE.GridHelper(10240, 40, 0x38bdf8, 0x475569);
     grid.position.y = 0.1;
     const gridMats = Array.isArray(grid.material) ? grid.material : [grid.material];
     for (const m of gridMats) {
@@ -721,6 +915,9 @@ export default function SaigonViewport3D({
     const buildingsGroup = new THREE.Group();
     const signalsGroup = new THREE.Group();
     const trafficGroup = new THREE.Group();
+    const npcsGroup = new THREE.Group();
+    const heatmapGroup = new THREE.Group();
+    const closuresGroup = new THREE.Group();
 
     waterwaysGroup.visible = layersRef.current.waterways;
     natureGroup.visible = layersRef.current.nature;
@@ -728,8 +925,21 @@ export default function SaigonViewport3D({
     buildingsGroup.visible = layersRef.current.buildings;
     signalsGroup.visible = layersRef.current.signals;
     trafficGroup.visible = layersRef.current.traffic;
+    npcsGroup.visible = layersRef.current.npcsAndStalls;
+    heatmapGroup.visible = layersRef.current.congestionHeatmap;
 
-    scene.add(waterwaysGroup, natureGroup, roadsGroup, buildingsGroup, signalsGroup, trafficGroup);
+    scene.add(
+      waterwaysGroup,
+      natureGroup,
+      roadsGroup,
+      buildingsGroup,
+      signalsGroup,
+      trafficGroup,
+      npcsGroup,
+      heatmapGroup,
+      closuresGroup
+    );
+
     groupsRef.current = {
       chunkGrid: chunkGridGroup,
       roads: roadsGroup,
@@ -738,17 +948,28 @@ export default function SaigonViewport3D({
       waterways: waterwaysGroup,
       traffic: trafficGroup,
       signals: signalsGroup,
+      npcs: npcsGroup,
+      heatmap: heatmapGroup,
     };
 
     const facadeTex = createSaigonFacadeTextures();
     let buildingWallMat: THREE.MeshStandardMaterial | null = null;
+    let roadsMat: THREE.MeshStandardMaterial | null = null;
+    let colliderGrid: BuildingColliderGrid | null = null;
 
     if (sceneData) {
-      // 1. Waterways (Saigon River, Nhieu Loc - Thi Nghe Canal, Ben Nghe Canal)
+      colliderGrid = new BuildingColliderGrid(sceneData.buildings);
+      // Place player cleanly on a verified road centerline near Ben Thanh Market!
+      const safeSpawn = findSafeRoadSpawn(sceneData.roads, colliderGrid);
+      playerStateRef.current.x = safeSpawn.x;
+      playerStateRef.current.z = safeSpawn.z;
+      playerStateRef.current.yaw = safeSpawn.yaw;
+      playerStateRef.current.speed = 0;
+
       const waterMat = new THREE.MeshStandardMaterial({
         color: 0x166078,
-        roughness: 0.18,
-        metalness: 0.45,
+        roughness: 0.16,
+        metalness: 0.5,
       });
       for (const river of sceneData.waterways) {
         if (river.points_xz.length < 3) continue;
@@ -765,35 +986,76 @@ export default function SaigonViewport3D({
           mesh.receiveShadow = true;
           waterwaysGroup.add(mesh);
         } catch {
-          // ignore degenerate water ring
+          // ignore degenerate ring
         }
       }
 
-      // 2. Real OSM Parks & Instanced Tropical Trees
       const parksMesh = buildFastParksMesh(sceneData.parks || []);
       if (parksMesh) natureGroup.add(parksMesh);
       if (sceneData.trees && sceneData.trees.length > 0) {
         natureGroup.add(buildInstancedTreesGroup(sceneData.trees));
       }
 
-      // 3. ALL Real OSM Roads & Saigon Alleys (1 GPU draw call!)
-      const mergedRoads = buildFastRoadsMesh(sceneData.roads);
-      if (mergedRoads) roadsGroup.add(mergedRoads);
-
-      // 4. ALL Real OSM Buildings with Facades, Night Windows & Saigon Roofs (2 GPU draw calls!)
-      const built = buildFastSaigonBuildings(sceneData.buildings, sceneData.landmarks, facadeTex);
-      if (built) {
-        buildingsGroup.add(built.wallsMesh, built.roofsMesh);
-        buildingWallMat = built.wallMat;
+      const builtRoads = buildFastRoadsMesh(sceneData.roads);
+      if (builtRoads) {
+        roadsGroup.add(builtRoads.mesh);
+        roadsMat = builtRoads.mat;
       }
 
-      // 5. Hero Saigon skyline landmarks & beacon rings
+      const builtBldgs = buildFastSaigonBuildings(sceneData.buildings, sceneData.landmarks, facadeTex);
+      if (builtBldgs) {
+        buildingsGroup.add(builtBldgs.wallsMesh, builtBldgs.roofsMesh);
+        buildingWallMat = builtBldgs.wallMat;
+      }
+
       for (const lm of sceneData.landmarks) {
         buildingsGroup.add(buildHeroLandmarkGroup(lm));
       }
     }
 
-    // 6. Real OSM Traffic Signals (Instanced Poles + Glowing Green / Yellow / Red Signal Heads!)
+    // Phase 5: 3D Saigon Tropical Rain Streak System (3,500 falling rain lines in 1 draw call!)
+    const RAIN_COUNT = 3500;
+    const rainPositions = new Float32Array(RAIN_COUNT * 6);
+    const rainVelocities = new Float32Array(RAIN_COUNT);
+    const RAIN_SPAN = 380;
+    const RAIN_HEIGHT = 220;
+    for (let i = 0; i < RAIN_COUNT; i++) {
+      const rx = (Math.random() - 0.5) * RAIN_SPAN;
+      const ry = Math.random() * RAIN_HEIGHT;
+      const rz = (Math.random() - 0.5) * RAIN_SPAN;
+      rainPositions[i * 6] = rx;
+      rainPositions[i * 6 + 1] = ry;
+      rainPositions[i * 6 + 2] = rz;
+      rainPositions[i * 6 + 3] = rx - 0.6;
+      rainPositions[i * 6 + 4] = ry - 6.5;
+      rainPositions[i * 6 + 5] = rz - 0.3;
+      rainVelocities[i] = 75 + Math.random() * 45;
+    }
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute("position", new THREE.BufferAttribute(rainPositions, 3));
+    const rainMat = new THREE.LineBasicMaterial({
+      color: 0xcbe8ff,
+      transparent: true,
+      opacity: 0.0,
+      depthWrite: false,
+    });
+    const rainLines = new THREE.LineSegments(rainGeo, rainMat);
+    rainLines.frustumCulled = false;
+    scene.add(rainLines);
+
+    // Phase 6: Articulated GTA 5-Style 3D Saigon Protagonist + Motorbike & Supercar/VinFast/CSGT Garage
+    const playerAvatar = createSaigonPlayerRig(characterIdRef.current);
+    playerAvatar.root.visible = false;
+    playerRigRef.current = playerAvatar;
+    scene.add(playerAvatar.root);
+
+    const carGarage = createSaigonCarGarageRig();
+    carGarage.root.visible = false;
+    carGarage.setActiveCar(vehicleIdRef.current);
+    carGarageRef.current = carGarage;
+    scene.add(carGarage.root);
+
+    // Phase 4/8: Real OSM Traffic Signals (Instanced Poles + Glowing Green / Yellow / Red Orbs)
     const MAX_SIGNALS = 1500;
     const poleMesh = new THREE.InstancedMesh(
       new THREE.CylinderGeometry(0.22, 0.28, 7.2, 5),
@@ -801,84 +1063,245 @@ export default function SaigonViewport3D({
       MAX_SIGNALS
     );
     const orbGeo = new THREE.SphereGeometry(1.35, 8, 8);
-    const greenOrbMesh = new THREE.InstancedMesh(
-      orbGeo,
-      new THREE.MeshBasicMaterial({ color: 0x22c55e }),
-      MAX_SIGNALS
-    );
-    const yellowOrbMesh = new THREE.InstancedMesh(
-      orbGeo,
-      new THREE.MeshBasicMaterial({ color: 0xfacc15 }),
-      MAX_SIGNALS
-    );
-    const redOrbMesh = new THREE.InstancedMesh(
-      orbGeo,
-      new THREE.MeshBasicMaterial({ color: 0xef4444 }),
-      MAX_SIGNALS
-    );
-    poleMesh.count = 0;
-    greenOrbMesh.count = 0;
-    yellowOrbMesh.count = 0;
-    redOrbMesh.count = 0;
+    const greenOrbMesh = new THREE.InstancedMesh(orbGeo, new THREE.MeshBasicMaterial({ color: 0x22c55e }), MAX_SIGNALS);
+    const yellowOrbMesh = new THREE.InstancedMesh(orbGeo, new THREE.MeshBasicMaterial({ color: 0xfacc15 }), MAX_SIGNALS);
+    const redOrbMesh = new THREE.InstancedMesh(orbGeo, new THREE.MeshBasicMaterial({ color: 0xef4444 }), MAX_SIGNALS);
+    poleMesh.count = greenOrbMesh.count = yellowOrbMesh.count = redOrbMesh.count = 0;
+    poleMesh.frustumCulled =
+      greenOrbMesh.frustumCulled =
+      yellowOrbMesh.frustumCulled =
+      redOrbMesh.frustumCulled =
+        false;
     signalsGroup.add(poleMesh, greenOrbMesh, yellowOrbMesh, redOrbMesh);
 
-    // 7. Instanced Graph-Routed Saigon Traffic (up to 2,000 motorbikes + 500 cars + 120 buses!)
+    // Phase 8: Multi-Part Instanced Graph-Routed Saigon Traffic (Scooters+Riders, Sculpted Cars, Saigon Buses)
     const MAX_BIKES = 2000;
     const MAX_CARS = 500;
     const MAX_BUSES = 120;
+    const initColor = new THREE.Color(0xffffff);
 
-    const bikeMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(1.15, 1.4, 2.3),
-      new THREE.MeshStandardMaterial({
-        color: 0xfbbf24,
-        emissive: 0xf59e0b,
-        emissiveIntensity: 0.72,
-        roughness: 0.3,
-      }),
-      MAX_BIKES
+    const bikeBodyMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.32,
+      metalness: 0.45,
+    });
+    const bikeRiderMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.72,
+    });
+    const carBodyMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.22,
+      metalness: 0.62,
+    });
+    const carCabinMat = new THREE.MeshStandardMaterial({
+      color: 0x0f172a,
+      roughness: 0.12,
+      metalness: 0.88,
+    });
+    const carHeadlightMat = new THREE.MeshBasicMaterial({ color: 0xfef3c7 });
+    const busBodyMat = new THREE.MeshStandardMaterial({
+      color: 0x16a34a,
+      roughness: 0.38,
+      metalness: 0.25,
+    });
+
+    const bikeMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(0.74, 0.78, 1.98), bikeBodyMat, MAX_BIKES);
+    const bikeRiderMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(0.46, 0.92, 0.42), bikeRiderMat, MAX_BIKES);
+    const carMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1.92, 0.76, 4.45), carBodyMat, MAX_CARS);
+    const carCabinMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1.56, 0.56, 2.25), carCabinMat, MAX_CARS);
+    const carLightsMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1.58, 0.18, 0.16), carHeadlightMat, MAX_CARS);
+    const busMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(2.55, 2.95, 10.4), busBodyMat, MAX_BUSES);
+    const busWindowMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(2.6, 1.05, 8.8), carCabinMat, MAX_BUSES);
+
+    bikeMesh.count =
+      bikeRiderMesh.count =
+      carMesh.count =
+      carCabinMesh.count =
+      carLightsMesh.count =
+      busMesh.count =
+      busWindowMesh.count =
+        0;
+    bikeMesh.setColorAt(0, initColor);
+    bikeRiderMesh.setColorAt(0, initColor);
+    carMesh.setColorAt(0, initColor);
+    bikeMesh.frustumCulled =
+      bikeRiderMesh.frustumCulled =
+      carMesh.frustumCulled =
+      carCabinMesh.frustumCulled =
+      carLightsMesh.frustumCulled =
+      busMesh.frustumCulled =
+      busWindowMesh.frustumCulled =
+        false;
+    trafficGroup.add(
+      bikeMesh,
+      bikeRiderMesh,
+      carMesh,
+      carCabinMesh,
+      carLightsMesh,
+      busMesh,
+      busWindowMesh
     );
-    const carMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(2.2, 1.6, 4.6),
-      new THREE.MeshStandardMaterial({
-        color: 0xf8fafc,
-        emissive: 0x38bdf8,
-        emissiveIntensity: 0.45,
-        roughness: 0.25,
-        metalness: 0.4,
-      }),
-      MAX_CARS
+
+    // Phase 7 & 9: Smooth Anatomical Multi-Part Instanced Vietnamese Street NPCs (6 Saigon Archetypes!)
+    // Smooth organic Capsules + tapered Torso + oval Heads + Hair + Nón Lá + Shipper Delivery Bags
+    const MAX_NPCS = 1000;
+    const npcLegsMesh = new THREE.InstancedMesh(
+      new THREE.CapsuleGeometry(0.16, 0.56, 6, 10),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 }),
+      MAX_NPCS
     );
-    const busMesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(2.7, 3.2, 10.5),
-      new THREE.MeshStandardMaterial({
-        color: 0x22c55e,
-        emissive: 0x16a34a,
-        emissiveIntensity: 0.5,
-        roughness: 0.4,
-      }),
-      MAX_BUSES
+    const npcTorsoMesh = new THREE.InstancedMesh(
+      new THREE.CylinderGeometry(0.22, 0.17, 0.64, 12),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.68 }),
+      MAX_NPCS
     );
-    bikeMesh.count = 0;
-    carMesh.count = 0;
-    busMesh.count = 0;
-    trafficGroup.add(bikeMesh, carMesh, busMesh);
+    const npcHeadMesh = new THREE.InstancedMesh(
+      new THREE.SphereGeometry(0.135, 12, 10),
+      new THREE.MeshStandardMaterial({ color: 0xd9a47c, roughness: 0.62 }),
+      MAX_NPCS
+    );
+    const npcNonLaMesh = new THREE.InstancedMesh(
+      new THREE.ConeGeometry(0.42, 0.26, 14), // Iconic Vietnamese Nón Lá!
+      new THREE.MeshStandardMaterial({ color: 0xe6c87a, roughness: 0.85 }),
+      MAX_NPCS
+    );
+    const npcDeliveryMesh = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(0.42, 0.46, 0.3), // Saigon Tech Shipper insulated thermal bag!
+      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.45 }),
+      MAX_NPCS
+    );
+    npcLegsMesh.count =
+      npcTorsoMesh.count =
+      npcHeadMesh.count =
+      npcNonLaMesh.count =
+      npcDeliveryMesh.count =
+        0;
+    npcLegsMesh.setColorAt(0, initColor);
+    npcTorsoMesh.setColorAt(0, initColor);
+    npcDeliveryMesh.setColorAt(0, initColor);
+    npcLegsMesh.frustumCulled =
+      npcTorsoMesh.frustumCulled =
+      npcHeadMesh.frustumCulled =
+      npcNonLaMesh.frustumCulled =
+      npcDeliveryMesh.frustumCulled =
+        false;
+
+    const MAX_STALLS = 300;
+    const stallMesh = new THREE.InstancedMesh(
+      new THREE.ConeGeometry(2.6, 1.6, 6), // Colorful Saigon sidewalk café umbrella / awning!
+      new THREE.MeshStandardMaterial({
+        color: 0xffedd5,
+        emissive: 0xf97316,
+        emissiveIntensity: 0.75,
+        roughness: 0.6,
+      }),
+      MAX_STALLS
+    );
+    stallMesh.count = 0;
+    stallMesh.frustumCulled = false;
+    npcsGroup.add(
+      npcLegsMesh,
+      npcTorsoMesh,
+      npcHeadMesh,
+      npcNonLaMesh,
+      npcDeliveryMesh,
+      stallMesh
+    );
+
+    // Phase 9: Live Traffic Congestion Heatmap Overlay Ribbons (Green -> Amber -> Crimson)
+    const MAX_HEAT = 320;
+    const heatMesh = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(1, 0.45, 7.5),
+      new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.72 }),
+      MAX_HEAT
+    );
+    heatMesh.count = 0;
+    heatMesh.setColorAt(0, initColor);
+    heatMesh.frustumCulled = false;
+    heatmapGroup.add(heatMesh);
+
+    // Urban Planner Road-Closure Hazard Rings
+    const MAX_CLOSURES = 32;
+    const closureMesh = new THREE.InstancedMesh(
+      new THREE.RingGeometry(0.85, 1.0, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0xef4444,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85,
+      }),
+      MAX_CLOSURES
+    );
+    closureMesh.count = 0;
+    closureMesh.frustumCulled = false;
+    closuresGroup.add(closureMesh);
 
     const pressedKeys = new Set<string>();
+    const camOrbit = {
+      yawOffset: 0,
+      pitch: 0.24,
+      zoom: 1.0,
+      dragging: false,
+      lastX: 0,
+      lastY: 0,
+      lastInteractMs: 0,
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (
+        controlModeRef.current !== "observer" &&
+        (e.code === "Space" ||
+          e.code === "ArrowUp" ||
+          e.code === "ArrowDown" ||
+          e.code === "ArrowLeft" ||
+          e.code === "ArrowRight")
+      ) {
+        e.preventDefault();
+      }
+      // GTA 5 'C' shortcut: instant Front-Face / Rear Chase flip!
+      if (controlModeRef.current !== "observer" && e.code === "KeyC" && !e.repeat) {
+        const norm = Math.atan2(Math.sin(camOrbit.yawOffset), Math.cos(camOrbit.yawOffset));
+        camOrbit.yawOffset = Math.abs(norm) > 1.5 ? 0 : Math.PI;
+        camOrbit.pitch = Math.abs(norm) > 1.5 ? 0.24 : 0.14;
+        camOrbit.lastInteractMs = performance.now();
+      }
       pressedKeys.add(e.code);
     };
     const onKeyUp = (e: KeyboardEvent) => pressedKeys.delete(e.code);
+    const onBlur = () => {
+      pressedKeys.clear();
+      camOrbit.dragging = false;
+    };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
 
     const raycaster = new THREE.Raycaster();
     const pointerDownPos = { x: 0, y: 0 };
     const onPointerDown = (e: PointerEvent) => {
       pointerDownPos.x = e.clientX;
       pointerDownPos.y = e.clientY;
+      if (controlModeRef.current !== "observer" && (e.button === 0 || e.button === 2)) {
+        camOrbit.dragging = true;
+        camOrbit.lastX = e.clientX;
+        camOrbit.lastY = e.clientY;
+        camOrbit.lastInteractMs = performance.now();
+      }
+    };
+    const onPointerMove = (e: PointerEvent) => {
+      if (!camOrbit.dragging || controlModeRef.current === "observer") return;
+      const dx = e.clientX - camOrbit.lastX;
+      const dy = e.clientY - camOrbit.lastY;
+      camOrbit.lastX = e.clientX;
+      camOrbit.lastY = e.clientY;
+      camOrbit.yawOffset -= dx * 0.0085;
+      camOrbit.pitch = THREE.MathUtils.clamp(camOrbit.pitch + dy * 0.0065, 0.03, 1.15);
+      camOrbit.lastInteractMs = performance.now();
     };
     const onPointerUp = (e: PointerEvent) => {
+      camOrbit.dragging = false;
       if (e.button !== 0) return;
       if (Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y) > 5) return;
       const rect = renderer.domElement.getBoundingClientRect();
@@ -890,18 +1313,34 @@ export default function SaigonViewport3D({
       const hits = raycaster.intersectObject(groundMesh);
       if (hits.length > 0) {
         const p = hits[0].point;
-        reticle.position.set(p.x, 1.0, p.z);
-        reticle.visible = true;
-        onSelectPoint({
-          x: p.x,
-          z: p.z,
-          cx: Math.floor(p.x / 256),
-          cz: Math.floor(p.z / 256),
-        });
+        if (closureToolRef.current) {
+          onPlaceRoadClosure(p.x, p.z);
+        } else {
+          reticle.position.set(p.x, 1.0, p.z);
+          reticle.visible = true;
+          onSelectPoint({
+            x: p.x,
+            z: p.z,
+            cx: Math.floor(p.x / 256),
+            cz: Math.floor(p.z / 256),
+          });
+        }
       }
     };
+    const onWheel = (e: WheelEvent) => {
+      if (controlModeRef.current === "observer") return;
+      e.preventDefault();
+      camOrbit.zoom = THREE.MathUtils.clamp(camOrbit.zoom + e.deltaY * 0.0008, 0.42, 2.2);
+      camOrbit.lastInteractMs = performance.now();
+    };
+    const onContextMenu = (e: MouseEvent) => {
+      if (controlModeRef.current !== "observer") e.preventDefault();
+    };
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
-    renderer.domElement.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    renderer.domElement.addEventListener("wheel", onWheel, { passive: false });
+    renderer.domElement.addEventListener("contextmenu", onContextMenu);
 
     const onResize = () => {
       const w = container.clientWidth || window.innerWidth;
@@ -916,11 +1355,17 @@ export default function SaigonViewport3D({
     let lastTime = performance.now();
     let frameCount = 0;
     let fpsTimer = lastTime;
+    let playerHudTimer = lastTime;
+    let lastRedLightViolationMs = 0;
+    let lastSpeedViolationMs = 0;
+    let lastViolatedNodeId = -1;
     const dummy = new THREE.Object3D();
     const fwd = new THREE.Vector3();
     const right = new THREE.Vector3();
+    const tmpCol = new THREE.Color();
 
     const skyDay = new THREE.Color(0x82c7f7);
+    const skyStorm = new THREE.Color(0x3a495c);
     const skySunset = new THREE.Color(0xd97856);
     const skyNight = new THREE.Color(0x070e1f);
     const groundDay = new THREE.Color(0x3a4452);
@@ -939,80 +1384,360 @@ export default function SaigonViewport3D({
         fpsTimer = now;
       }
 
-      const fly = flyAnimRef.current;
-      if (fly && fly.active) {
-        fly.progress = Math.min(1, fly.progress + dt * 1.45);
-        const ease = 1 - Math.pow(1 - fly.progress, 3);
-        camera.position.lerpVectors(fly.startPos, fly.endPos, ease);
-        controls.target.lerpVectors(fly.startTarget, fly.endTarget, ease);
-        if (fly.progress >= 1) fly.active = false;
-      }
+      const mode = controlModeRef.current;
+      const activeVehicle = vehicleIdRef.current;
+      const weather = weatherRef.current;
+      const rain = weather.rain_intensity;
+      const wetness = weather.road_wetness;
 
-      const moveSpeed = (pressedKeys.has("ShiftLeft") ? 650 : 190) * dt;
-      if (pressedKeys.size > 0) {
-        camera.getWorldDirection(fwd);
-        fwd.y = 0;
-        if (fwd.lengthSq() > 0) fwd.normalize();
-        right.crossVectors(fwd, THREE.Object3D.DEFAULT_UP).normalize();
-
-        const delta = new THREE.Vector3();
-        if (pressedKeys.has("KeyW")) delta.addScaledVector(fwd, moveSpeed);
-        if (pressedKeys.has("KeyS")) delta.addScaledVector(fwd, -moveSpeed);
-        if (pressedKeys.has("KeyD")) delta.addScaledVector(right, moveSpeed);
-        if (pressedKeys.has("KeyA")) delta.addScaledVector(right, -moveSpeed);
-        if (pressedKeys.has("KeyE")) delta.y += moveSpeed * 0.7;
-        if (pressedKeys.has("KeyQ")) delta.y -= moveSpeed * 0.7;
-        if (delta.lengthSq() > 0) {
-          camera.position.add(delta);
-          controls.target.add(delta);
-        }
-      }
-
-      controls.update();
-
-      // Dynamic 24-hour Saigon tropical sunlight + automatic night window glow!
       const hour = (secondsOfDayRef.current / 3600) % 24;
       const sunAngle = ((hour - 6) / 12) * Math.PI;
       const sunElev = Math.sin(sunAngle);
-      sunLight.position.set(Math.cos(sunAngle) * 1400, Math.max(100, sunElev * 1500), 420);
-
       let nightFactor = 0;
       if (sunElev > 0.25) {
-        curSky.copy(skyDay);
-        sunLight.intensity = 2.0 + sunElev * 0.65;
-        sunLight.color.setHex(0xfff7e6);
-        hemiLight.intensity = 0.98;
         nightFactor = 0.0;
       } else if (sunElev > -0.1) {
         const t = (sunElev + 0.1) / 0.35;
-        curSky.lerpColors(skyNight, skySunset, t);
-        sunLight.intensity = Math.max(0.3, t * 1.7);
+        nightFactor = 1.0 - t;
+      } else {
+        nightFactor = 1.0;
+      }
+
+      // === PHASE 6: PLAYER GTA 5 DRIVING (MOTORBIKE / TURISMO R / SAIGON GT / PATROL) & WALK MODE ===
+      controls.enabled = mode === "observer";
+      if (mode !== "observer") {
+        const ps = playerStateRef.current;
+        const isWalking = mode === "walk";
+        const isCar = mode === "vehicle" && activeVehicle !== "motorbike";
+        const spec = SAIGON_VEHICLE_SPECS[activeVehicle];
+
+        const baseMaxSpeed = isWalking ? 5.6 : spec.maxSpeedMs * (1 - wetness * 0.1);
+        // Vietnam Road Traffic Law 2024 urban speed limit: 60 km/h (16.67 m/s), or 40 km/h if 0/12 GPLX pts
+        const maxSpeed = isWalking
+          ? baseMaxSpeed
+          : licenseSuspendedRef.current
+            ? Math.min(baseMaxSpeed, 40 / 3.6)
+            : speedLimiterRef.current
+              ? Math.min(baseMaxSpeed, 60 / 3.6)
+              : baseMaxSpeed;
+        const accel = isWalking ? 18.0 : spec.accel;
+        const turnRate = isWalking ? 3.2 : spec.turnRate;
+
+        const throttle =
+          (pressedKeys.has("KeyW") || pressedKeys.has("ArrowUp") ? 1 : 0) -
+          (pressedKeys.has("KeyS") || pressedKeys.has("ArrowDown") ? 1 : 0);
+        const steer =
+          (pressedKeys.has("KeyA") || pressedKeys.has("ArrowLeft") ? 1 : 0) -
+          (pressedKeys.has("KeyD") || pressedKeys.has("ArrowRight") ? 1 : 0);
+        const braking = pressedKeys.has("Space");
+        const wantsNitro =
+          !isWalking &&
+          !speedLimiterRef.current &&
+          !licenseSuspendedRef.current &&
+          (pressedKeys.has("ShiftLeft") || pressedKeys.has("ShiftRight")) &&
+          throttle > 0 &&
+          !braking &&
+          ps.nitro > 2;
+
+        if (wantsNitro) {
+          ps.nitro = Math.max(0, ps.nitro - dt * 28);
+        } else {
+          ps.nitro = Math.min(100, ps.nitro + dt * 16);
+        }
+
+        if (braking) {
+          ps.speed *= Math.max(0, 1 - dt * (isCar ? 5.2 : 6.8));
+        } else if (throttle !== 0) {
+          const mult = isWalking
+            ? pressedKeys.has("ShiftLeft")
+              ? 1.45
+              : 1.0
+            : wantsNitro
+              ? spec.nitroMultiplier
+              : 1.0;
+          ps.speed = THREE.MathUtils.clamp(
+            ps.speed + throttle * accel * mult * dt,
+            -maxSpeed * 0.32,
+            maxSpeed * mult
+          );
+        } else {
+          ps.speed *= Math.max(0, 1 - dt * (isCar ? 1.8 : 2.8));
+        }
+
+        const steerFactor = isWalking
+          ? 1
+          : Math.min(1, Math.abs(ps.speed) / (isCar ? 5.5 : 3.0) + 0.18) *
+            (ps.speed >= -0.1 ? 1 : -1);
+        // Slightly reduce turn rate at extreme hypercar speeds for smooth boulevard cruising
+        const speedStability = isCar ? 1 / (1 + Math.abs(ps.speed) * 0.015) : 1;
+        ps.yaw += steer * turnRate * steerFactor * speedStability * dt;
+
+        // Sharp lean for motorbike, subtle suspension body-roll for cars!
+        const targetLean = isWalking
+          ? 0
+          : isCar
+            ? steer * Math.min(0.065, Math.abs(ps.speed) * 0.0022)
+            : -steer * Math.min(0.32, Math.abs(ps.speed) * 0.024);
+        ps.lean += (targetLean - ps.lean) * Math.min(1, dt * 9);
+
+        const nextX = ps.x + Math.sin(ps.yaw) * ps.speed * dt;
+        const nextZ = ps.z + Math.cos(ps.yaw) * ps.speed * dt;
+        const radius = isWalking ? 0.55 : spec.collisionRadius;
+
+        // Exact 2D polygon wall-sliding collision (with safe escape if ever overlapping)
+        const alreadyInside = colliderGrid ? colliderGrid.collides(ps.x, ps.z, radius) : false;
+        if (alreadyInside || !colliderGrid || !colliderGrid.collides(nextX, ps.z, radius)) {
+          ps.x = nextX;
+        } else {
+          ps.speed *= 0.42;
+        }
+        if (alreadyInside || !colliderGrid || !colliderGrid.collides(ps.x, nextZ, radius)) {
+          ps.z = nextZ;
+        } else {
+          ps.speed *= 0.42;
+        }
+
+        if (isCar) {
+          playerAvatar.root.visible = false;
+          playerAvatar.headlight.intensity = 0;
+          carGarage.root.visible = true;
+          carGarage.root.position.set(ps.x, 0.42, ps.z);
+          carGarage.root.rotation.set(0, ps.yaw, ps.lean);
+          carGarage.updateAnimation(
+            activeVehicle,
+            ps.speed,
+            steer,
+            braking,
+            wantsNitro,
+            nightFactor,
+            rain,
+            dt,
+            now * 0.001
+          );
+        } else {
+          carGarage.root.visible = false;
+          carGarage.headlight.intensity = 0;
+          playerAvatar.root.visible = true;
+          playerAvatar.root.position.set(ps.x, 0.45, ps.z);
+          playerAvatar.root.rotation.set(0, ps.yaw, ps.lean);
+          playerAvatar.updateAnimation(
+            isWalking ? "walk" : "motorbike",
+            ps.speed,
+            steer,
+            dt,
+            now * 0.001
+          );
+          playerAvatar.headlight.intensity = isWalking ? 0 : 12 + nightFactor * 28 + rain * 15;
+        }
+
+        // Dynamic GTA 5 Speed FOV kick (52 deg -> up to 68 deg at hypercar Nitro speed!)
+        const targetFov = 52 + Math.min(16, (Math.abs(ps.speed) / 68) * 14 + (wantsNitro ? 4.5 : 0));
+        if (Math.abs(camera.fov - targetFov) > 0.05) {
+          camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 6);
+          camera.updateProjectionMatrix();
+        }
+
+        // True GTA 5 360-degree Free-Orbit Chase Camera!
+        // Drag mouse to spin 360° around character face or car; scroll wheel to zoom in/out; press C to flip front/back.
+        // Auto-centers gently behind vehicle ONLY while moving forward & untouched for > 3s!
+        if (!camOrbit.dragging && Math.abs(ps.speed) > 2.2 && now - camOrbit.lastInteractMs > 3000) {
+          const normYaw = Math.atan2(Math.sin(camOrbit.yawOffset), Math.cos(camOrbit.yawOffset));
+          camOrbit.yawOffset = normYaw * Math.max(0, 1 - dt * 2.4);
+          camOrbit.pitch += (0.24 - camOrbit.pitch) * Math.min(1, dt * 2.0);
+        }
+
+        const baseDist = isWalking ? 3.8 : spec.camBack + (wantsNitro ? 0.9 : 0);
+        const orbitDist = baseDist * camOrbit.zoom;
+        const totalYaw = ps.yaw + camOrbit.yawOffset;
+        const horizDist = Math.cos(camOrbit.pitch) * orbitDist;
+        const focusY = isWalking ? 1.72 : isCar ? 1.3 : 1.55;
+
+        const desiredCam = new THREE.Vector3(
+          ps.x - Math.sin(totalYaw) * horizDist,
+          Math.max(0.85, focusY + Math.sin(camOrbit.pitch) * orbitDist),
+          ps.z - Math.cos(totalYaw) * horizDist
+        );
+
+        // Look straight at face/car when inspecting from front/side; look slightly down-road when chasing from behind
+        const alignBehind = Math.max(0, Math.cos(camOrbit.yawOffset));
+        const forwardLook = alignBehind * (isWalking ? 1.8 : 4.5) * Math.min(1, Math.abs(ps.speed) / 4);
+        const desiredLook = new THREE.Vector3(
+          ps.x + Math.sin(ps.yaw) * forwardLook,
+          focusY,
+          ps.z + Math.cos(ps.yaw) * forwardLook
+        );
+
+        const camLerp = camOrbit.dragging ? Math.min(1, dt * 22) : Math.min(1, dt * 11);
+        camera.position.lerp(desiredCam, camLerp);
+        controls.target.lerp(desiredLook, Math.min(1, dt * 14));
+        camera.lookAt(controls.target);
+
+        if (now - playerHudTimer > 100) {
+          playerHudTimer = now;
+          const speedKmh = Math.abs(ps.speed * 3.6);
+          onPlayerTelemetry({
+            speedKmh,
+            x: ps.x,
+            z: ps.z,
+            headingDeg: (((ps.yaw * 180) / Math.PI) % 360 + 360) % 360,
+            nitroPct: Math.round(ps.nitro),
+            nitroActive: wantsNitro,
+          });
+
+          // Live Vietnam Traffic Law Compliance Check (Luật TTATGTĐB 2024 & NĐ 168/2024/NĐ-CP)
+          if (!isWalking && speedKmh > 12) {
+            // 1. Check Red-Light crossing on 867 live OSM traffic signals
+            if (now - lastRedLightViolationMs > 8500) {
+              const liveSigs = signalsRef.current;
+              for (let si = 0; si < liveSigs.length; si++) {
+                const sig = liveSigs[si];
+                if (sig.light === 2 && sig.node_id !== lastViolatedNodeId) {
+                  const d2 = (sig.x - ps.x) * (sig.x - ps.x) + (sig.z - ps.z) * (sig.z - ps.z);
+                  if (d2 < 81) {
+                    lastRedLightViolationMs = now;
+                    lastViolatedNodeId = sig.node_id;
+                    onViolationRef.current({
+                      type: "red_light",
+                      pointsDeducted: 4,
+                      fineVnd: isCar ? 19_000_000 : 5_000_000,
+                      title: isCar
+                        ? "Vượt đèn đỏ (Ô tô): -4 điểm GPLX · Phạt 19 triệu đ"
+                        : "Vượt đèn đỏ (Xe máy): -4 điểm GPLX · Phạt 5 triệu đ",
+                      legalRef: "Nghị định 168/2024/NĐ-CP · Luật TTATGTĐB 2024",
+                    });
+                    break;
+                  }
+                }
+              }
+            }
+
+            // 2. Check Urban Speed Limit (TP.HCM inner-city 60 km/h, alert when > 70 km/h)
+            if (speedKmh > 70 && now - lastSpeedViolationMs > 8500) {
+              lastSpeedViolationMs = now;
+              const over = speedKmh - 60;
+              const pts = over > 35 ? 6 : over > 20 ? 4 : 2;
+              const fine = isCar
+                ? over > 35
+                  ? 13_000_000
+                  : over > 20
+                    ? 7_000_000
+                    : 5_000_000
+                : over > 20
+                  ? 7_000_000
+                  : 1_000_000;
+              onViolationRef.current({
+                type: "speeding",
+                pointsDeducted: pts,
+                fineVnd: fine,
+                title: `Vượt tốc độ nội đô (${Math.round(speedKmh)}/60 km/h): -${pts} điểm GPLX`,
+                legalRef: "Nghị định 168/2024/NĐ-CP · Tốc độ đông dân cư 60 km/h",
+              });
+            }
+          }
+        }
+      } else {
+        playerAvatar.root.visible = false;
+        playerAvatar.headlight.intensity = 0;
+        carGarage.root.visible = false;
+        carGarage.headlight.intensity = 0;
+        if (Math.abs(camera.fov - 52) > 0.05) {
+          camera.fov += (52 - camera.fov) * Math.min(1, dt * 6);
+          camera.updateProjectionMatrix();
+        }
+
+        const fly = flyAnimRef.current;
+        if (fly && fly.active) {
+          fly.progress = Math.min(1, fly.progress + dt * 1.45);
+          const ease = 1 - Math.pow(1 - fly.progress, 3);
+          camera.position.lerpVectors(fly.startPos, fly.endPos, ease);
+          controls.target.lerpVectors(fly.startTarget, fly.endTarget, ease);
+          if (fly.progress >= 1) fly.active = false;
+        }
+
+        const moveSpeed = (pressedKeys.has("ShiftLeft") ? 650 : 190) * dt;
+        if (pressedKeys.size > 0) {
+          camera.getWorldDirection(fwd);
+          fwd.y = 0;
+          if (fwd.lengthSq() > 0) fwd.normalize();
+          right.crossVectors(fwd, THREE.Object3D.DEFAULT_UP).normalize();
+
+          const delta = new THREE.Vector3();
+          if (pressedKeys.has("KeyW")) delta.addScaledVector(fwd, moveSpeed);
+          if (pressedKeys.has("KeyS")) delta.addScaledVector(fwd, -moveSpeed);
+          if (pressedKeys.has("KeyD")) delta.addScaledVector(right, moveSpeed);
+          if (pressedKeys.has("KeyA")) delta.addScaledVector(right, -moveSpeed);
+          if (pressedKeys.has("KeyE")) delta.y += moveSpeed * 0.7;
+          if (pressedKeys.has("KeyQ")) delta.y -= moveSpeed * 0.7;
+          if (delta.lengthSq() > 0) {
+            camera.position.add(delta);
+            controls.target.add(delta);
+          }
+        }
+        controls.update();
+      }
+
+      // === PHASE 5: TROPICAL 24H SKY, WET ASPHALT & 3D MONSOON RAIN ===
+      sunLight.position.set(Math.cos(sunAngle) * 1400, Math.max(100, sunElev * 1500), 420);
+
+      if (sunElev > 0.25) {
+        curSky.copy(skyDay).lerp(skyStorm, rain * 0.78);
+        sunLight.intensity = (2.0 + sunElev * 0.65) * (1 - rain * 0.58);
+        sunLight.color.setHex(0xfff7e6);
+        hemiLight.intensity = 0.98 - rain * 0.3;
+      } else if (sunElev > -0.1) {
+        const t = (sunElev + 0.1) / 0.35;
+        curSky.lerpColors(skyNight, skySunset, t).lerp(skyStorm, rain * 0.5);
+        sunLight.intensity = Math.max(0.3, t * 1.7 * (1 - rain * 0.45));
         sunLight.color.setHex(0xffb074);
         hemiLight.intensity = 0.42 + t * 0.45;
-        nightFactor = 1.0 - t;
       } else {
         curSky.copy(skyNight);
         sunLight.intensity = 0.38;
         sunLight.color.setHex(0x6495ed);
         hemiLight.intensity = 0.36;
-        nightFactor = 1.0;
       }
 
       scene.background = curSky;
       if (scene.fog instanceof THREE.FogExp2) {
         scene.fog.color.copy(curSky);
+        scene.fog.density = 0.00012 + rain * 0.00048;
       }
-      groundMat.color.lerpColors(groundDay, groundNight, nightFactor);
+      groundMat.color.lerpColors(groundDay, groundNight, Math.min(1, nightFactor + wetness * 0.3));
+      groundMat.roughness = 0.92 - wetness * 0.45;
+
+      if (roadsMat) {
+        // Mirror-wet Saigon rain asphalt reflections!
+        roadsMat.roughness = 0.86 - wetness * 0.74;
+        roadsMat.metalness = 0.06 + wetness * 0.52;
+      }
       if (buildingWallMat) {
-        buildingWallMat.emissiveIntensity = nightFactor * 1.55;
+        buildingWallMat.emissiveIntensity = Math.max(nightFactor * 1.6, rain * 0.45);
+      }
+      carLightsMesh.visible = true;
+
+      // Animate 3D rain streaks around active camera
+      if (rain > 0.04) {
+        rainLines.visible = true;
+        rainMat.opacity = Math.min(0.68, rain * 0.68);
+        rainLines.position.set(camera.position.x, Math.max(0, camera.position.y - 90), camera.position.z);
+        const arr = rainGeo.getAttribute("position") as THREE.BufferAttribute;
+        const posArr = arr.array as Float32Array;
+        const speedScale = 0.7 + rain * 0.8;
+        for (let i = 0; i < RAIN_COUNT; i++) {
+          const drop = rainVelocities[i] * speedScale * dt;
+          let y = posArr[i * 6 + 1] - drop;
+          if (y < -20) y += RAIN_HEIGHT;
+          posArr[i * 6 + 1] = y;
+          posArr[i * 6 + 4] = y - (4.5 + rain * 4.5);
+        }
+        arr.needsUpdate = true;
+      } else {
+        rainLines.visible = false;
       }
 
-      // Live Red/Yellow/Green Traffic Signals update
+      // === LIVE SIGNALS ===
       const sigs = signalsRef.current;
-      let pi = 0;
-      let gi = 0;
-      let yi = 0;
-      let ri = 0;
+      let pi = 0, gi = 0, yi = 0, ri = 0;
       for (let i = 0; i < sigs.length && pi < MAX_SIGNALS; i++) {
         const s = sigs[i];
         dummy.position.set(s.x, 3.6, s.z);
@@ -1023,13 +1748,9 @@ export default function SaigonViewport3D({
 
         dummy.position.set(s.x, 7.6, s.z);
         dummy.updateMatrix();
-        if (s.light === 0 && gi < MAX_SIGNALS) {
-          greenOrbMesh.setMatrixAt(gi++, dummy.matrix);
-        } else if (s.light === 1 && yi < MAX_SIGNALS) {
-          yellowOrbMesh.setMatrixAt(yi++, dummy.matrix);
-        } else if (ri < MAX_SIGNALS) {
-          redOrbMesh.setMatrixAt(ri++, dummy.matrix);
-        }
+        if (s.light === 0 && gi < MAX_SIGNALS) greenOrbMesh.setMatrixAt(gi++, dummy.matrix);
+        else if (s.light === 1 && yi < MAX_SIGNALS) yellowOrbMesh.setMatrixAt(yi++, dummy.matrix);
+        else if (ri < MAX_SIGNALS) redOrbMesh.setMatrixAt(ri++, dummy.matrix);
       }
       poleMesh.count = pi;
       greenOrbMesh.count = gi;
@@ -1040,31 +1761,255 @@ export default function SaigonViewport3D({
       if (yi > 0) yellowOrbMesh.instanceMatrix.needsUpdate = true;
       if (ri > 0) redOrbMesh.instanceMatrix.needsUpdate = true;
 
-      // Live Graph-Routed Saigon Vehicles update
+      // === LIVE MULTI-PART 3D SAIGON VEHICLES (Scooters+Riders, Sculpted Cars, Saigon Buses) ===
       const vehicles = vehiclesRef.current;
-      let bi = 0;
-      let ci = 0;
-      let bu = 0;
+      const carPalette = [
+        0xf8fafc, // Pearl White (common Saigon SUV/sedan)
+        0x00b4a6, // Xanh SM EV Taxi Teal!
+        0x1e293b, // Executive Graphite
+        0xb91c1c, // VinFast Crimson Red
+        0x1d4ed8, // Metallic Cobalt Sport
+        0xd4d4d8, // Silver Sedan
+        0xf59e0b, // Saigon Gold / Sport Coupe
+        0x16a34a, // Mai Linh Taxi Green
+      ];
+      const bikeBodyPalette = [0xdc2626, 0x1e293b, 0x2563eb, 0xf8fafc, 0x059669, 0xd97706];
+      const riderJacketPalette = [0x10b981, 0xf97316, 0x334155, 0x38bdf8, 0xf43f5e, 0xe2e8f0];
+
+      let bi = 0, ci = 0, bu = 0;
       for (let i = 0; i < vehicles.length; i++) {
         const v = vehicles[i];
-        dummy.position.set(v.x, v.kind === "bus" ? 2.1 : 1.2, v.z);
-        dummy.rotation.set(0, v.yaw, 0);
-        dummy.scale.set(1, 1, 1);
-        dummy.updateMatrix();
         if (v.kind === "motorbike" && bi < MAX_BIKES) {
-          bikeMesh.setMatrixAt(bi++, dummy.matrix);
+          dummy.position.set(v.x, 0.82, v.z);
+          dummy.rotation.set(0, v.yaw, 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          bikeMesh.setMatrixAt(bi, dummy.matrix);
+          tmpCol.setHex(bikeBodyPalette[v.id % bikeBodyPalette.length]);
+          bikeMesh.setColorAt(bi, tmpCol);
+
+          dummy.position.set(v.x - Math.sin(v.yaw) * 0.14, 1.56, v.z - Math.cos(v.yaw) * 0.14);
+          dummy.updateMatrix();
+          bikeRiderMesh.setMatrixAt(bi, dummy.matrix);
+          tmpCol.setHex(riderJacketPalette[v.id % riderJacketPalette.length]);
+          bikeRiderMesh.setColorAt(bi, tmpCol);
+          bi++;
         } else if (v.kind === "car" && ci < MAX_CARS) {
-          carMesh.setMatrixAt(ci++, dummy.matrix);
+          dummy.position.set(v.x, 0.86, v.z);
+          dummy.rotation.set(0, v.yaw, 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          carMesh.setMatrixAt(ci, dummy.matrix);
+          tmpCol.setHex(carPalette[v.id % carPalette.length]);
+          carMesh.setColorAt(ci, tmpCol);
+
+          // Tinted greenhouse cabin offset slightly back
+          dummy.position.set(v.x - Math.sin(v.yaw) * 0.22, 1.44, v.z - Math.cos(v.yaw) * 0.22);
+          dummy.updateMatrix();
+          carCabinMesh.setMatrixAt(ci, dummy.matrix);
+
+          // Front LED headlights bar
+          dummy.position.set(v.x + Math.sin(v.yaw) * 2.24, 0.92, v.z + Math.cos(v.yaw) * 2.24);
+          dummy.updateMatrix();
+          carLightsMesh.setMatrixAt(ci, dummy.matrix);
+          ci++;
         } else if (v.kind === "bus" && bu < MAX_BUSES) {
-          busMesh.setMatrixAt(bu++, dummy.matrix);
+          dummy.position.set(v.x, 1.95, v.z);
+          dummy.rotation.set(0, v.yaw, 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          busMesh.setMatrixAt(bu, dummy.matrix);
+
+          dummy.position.set(v.x, 2.38, v.z);
+          dummy.updateMatrix();
+          busWindowMesh.setMatrixAt(bu, dummy.matrix);
+          bu++;
         }
       }
-      bikeMesh.count = bi;
-      carMesh.count = ci;
-      busMesh.count = bu;
-      if (bi > 0) bikeMesh.instanceMatrix.needsUpdate = true;
-      if (ci > 0) carMesh.instanceMatrix.needsUpdate = true;
-      if (bu > 0) busMesh.instanceMatrix.needsUpdate = true;
+      bikeMesh.count = bikeRiderMesh.count = bi;
+      carMesh.count = carCabinMesh.count = carLightsMesh.count = ci;
+      busMesh.count = busWindowMesh.count = bu;
+      if (bi > 0) {
+        bikeMesh.instanceMatrix.needsUpdate = true;
+        bikeRiderMesh.instanceMatrix.needsUpdate = true;
+        if (bikeMesh.instanceColor) bikeMesh.instanceColor.needsUpdate = true;
+        if (bikeRiderMesh.instanceColor) bikeRiderMesh.instanceColor.needsUpdate = true;
+      }
+      if (ci > 0) {
+        carMesh.instanceMatrix.needsUpdate = true;
+        carCabinMesh.instanceMatrix.needsUpdate = true;
+        carLightsMesh.instanceMatrix.needsUpdate = true;
+        if (carMesh.instanceColor) carMesh.instanceColor.needsUpdate = true;
+      }
+      if (bu > 0) {
+        busMesh.instanceMatrix.needsUpdate = true;
+        busWindowMesh.instanceMatrix.needsUpdate = true;
+      }
+
+      // === PHASE 7 & 9: MULTI-PART VIETNAMESE STREET NPCs & SIDEWALK STALLS ===
+      const peds = pedestriansRef.current;
+      const pedCount = Math.min(peds.length, MAX_NPCS);
+      let nonLaCount = 0;
+      let shipperCount = 0;
+
+      for (let i = 0; i < pedCount; i++) {
+        const p = peds[i];
+        const yaw = p.yaw ?? 0;
+        const arch = p.archetype ?? (p.id % 6);
+        const isRaincoat = p.activity === 3;
+        const bob = p.activity === 2 ? 0 : Math.abs(Math.sin(now * 0.0085 + p.id)) * 0.1;
+
+        // 1. Legs / Lower Ao Dai
+        dummy.position.set(p.x, 0.52 + bob * 0.4, p.z);
+        dummy.rotation.set(0, yaw, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        npcLegsMesh.setMatrixAt(i, dummy.matrix);
+        const legHex = isRaincoat
+          ? 0x3b82f6
+          : arch === 3
+            ? 0xf8fafc // White flowing Ao Dai trousers
+            : arch === 0
+              ? 0x1e293b // District 1 dark office slacks
+              : arch === 4
+                ? 0x2563eb // Streetwear denim
+                : 0x334155;
+        tmpCol.setHex(legHex);
+        npcLegsMesh.setColorAt(i, tmpCol);
+
+        // 2. Torso / Vietnamese Outfit (or Saigon Poncho Raincoat in monsoon!)
+        dummy.position.set(p.x, 1.24 + bob, p.z);
+        dummy.scale.set(isRaincoat ? 1.22 : 1.0, 1.0, isRaincoat ? 1.22 : 1.0);
+        dummy.updateMatrix();
+        npcTorsoMesh.setMatrixAt(i, dummy.matrix);
+        const torsoHex = isRaincoat
+          ? p.id % 2 === 0
+            ? 0x60a5fa
+            : 0xa78bfa // Saigon blue/violet raincoat!
+          : arch === 0
+            ? p.id % 2 === 0
+              ? 0xf8fafc
+              : 0xbae6fd // Office white/sky button shirt
+            : arch === 1
+              ? p.id % 3 === 0
+                ? 0xf97316
+                : 0x10b981 // Grab green / ShopeeFood orange shipper!
+              : arch === 2
+                ? 0xf472b6 // Street vendor floral blouse
+                : arch === 3
+                  ? p.id % 2 === 0
+                    ? 0xffffff
+                    : 0xfbcfe8 // White / pastel pink Ao Dai!
+                  : arch === 4
+                    ? 0xfbbf24 // Gen-Z bright street tee
+                    : 0x94a3b8;
+        tmpCol.setHex(torsoHex);
+        npcTorsoMesh.setColorAt(i, tmpCol);
+
+        // 3. Head
+        dummy.position.set(p.x, 1.74 + bob, p.z);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        npcHeadMesh.setMatrixAt(i, dummy.matrix);
+
+        // 4. Vietnamese Nón Lá conical hat for street vendors & traditional locals!
+        if (arch === 2 || (arch === 5 && p.id % 2 === 0)) {
+          dummy.position.set(p.x, 1.98 + bob, p.z);
+          dummy.rotation.set(0, yaw, 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          npcNonLaMesh.setMatrixAt(nonLaCount++, dummy.matrix);
+        }
+
+        // 5. Saigon Tech Shipper thermal delivery backpack (behind back along -heading)
+        if (arch === 1) {
+          dummy.position.set(
+            p.x - Math.sin(yaw) * 0.34,
+            1.3 + bob,
+            p.z - Math.cos(yaw) * 0.34
+          );
+          dummy.rotation.set(0, yaw, 0);
+          dummy.scale.set(1, 1, 1);
+          dummy.updateMatrix();
+          npcDeliveryMesh.setMatrixAt(shipperCount, dummy.matrix);
+          tmpCol.setHex(p.id % 3 === 0 ? 0xea580c : 0x059669);
+          npcDeliveryMesh.setColorAt(shipperCount, tmpCol);
+          shipperCount++;
+        }
+      }
+
+      npcLegsMesh.count = pedCount;
+      npcTorsoMesh.count = pedCount;
+      npcHeadMesh.count = pedCount;
+      npcNonLaMesh.count = nonLaCount;
+      npcDeliveryMesh.count = shipperCount;
+      if (pedCount > 0) {
+        npcLegsMesh.instanceMatrix.needsUpdate = true;
+        npcTorsoMesh.instanceMatrix.needsUpdate = true;
+        npcHeadMesh.instanceMatrix.needsUpdate = true;
+        if (npcLegsMesh.instanceColor) npcLegsMesh.instanceColor.needsUpdate = true;
+        if (npcTorsoMesh.instanceColor) npcTorsoMesh.instanceColor.needsUpdate = true;
+      }
+      if (nonLaCount > 0) npcNonLaMesh.instanceMatrix.needsUpdate = true;
+      if (shipperCount > 0) {
+        npcDeliveryMesh.instanceMatrix.needsUpdate = true;
+        if (npcDeliveryMesh.instanceColor) npcDeliveryMesh.instanceColor.needsUpdate = true;
+      }
+
+      const stalls = stallsRef.current;
+      const stallCount = Math.min(stalls.length, MAX_STALLS);
+      for (let i = 0; i < stallCount; i++) {
+        const st = stalls[i];
+        dummy.position.set(st.x, 2.3, st.z);
+        dummy.rotation.set(0, (st.id * 0.7) % 6.28, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        stallMesh.setMatrixAt(i, dummy.matrix);
+      }
+      stallMesh.count = stallCount;
+      if (stallCount > 0) stallMesh.instanceMatrix.needsUpdate = true;
+
+      // === PHASE 9: LIVE TRAFFIC CONGESTION HEATMAP ===
+      const heat = heatmapRef.current;
+      let hi = 0;
+      for (let i = 0; i < heat.length && hi < MAX_HEAT; i++) {
+        const seg = heat[i];
+        const dx = seg.x1 - seg.x0;
+        const dz = seg.z1 - seg.z0;
+        const len = Math.hypot(dx, dz);
+        if (len < 2) continue;
+        dummy.position.set((seg.x0 + seg.x1) * 0.5, 1.15, (seg.z0 + seg.z1) * 0.5);
+        dummy.rotation.set(0, -Math.atan2(dz, dx), 0);
+        dummy.scale.set(len, 1, 1);
+        dummy.updateMatrix();
+        heatMesh.setMatrixAt(hi, dummy.matrix);
+        // Green (low) -> Amber (med) -> Crimson Red (gridlock)
+        if (seg.intensity > 0.72) tmpCol.setHex(0xef4444);
+        else if (seg.intensity > 0.42) tmpCol.setHex(0xf59e0b);
+        else tmpCol.setHex(0x22c55e);
+        heatMesh.setColorAt(hi, tmpCol);
+        hi++;
+      }
+      heatMesh.count = hi;
+      if (hi > 0) {
+        heatMesh.instanceMatrix.needsUpdate = true;
+        if (heatMesh.instanceColor) heatMesh.instanceColor.needsUpdate = true;
+      }
+
+      // === URBAN PLANNER ROAD CLOSURE HAZARD RINGS ===
+      const closures = closuresRef.current;
+      const clCount = Math.min(closures.length, MAX_CLOSURES);
+      const pulse = 1 + Math.sin(now * 0.006) * 0.05;
+      for (let i = 0; i < clCount; i++) {
+        const cl = closures[i];
+        dummy.position.set(cl.x, 1.4, cl.z);
+        dummy.rotation.set(-Math.PI / 2, 0, 0);
+        dummy.scale.set(cl.radius_m * pulse, cl.radius_m * pulse, 1);
+        dummy.updateMatrix();
+        closureMesh.setMatrixAt(i, dummy.matrix);
+      }
+      closureMesh.count = clCount;
+      if (clCount > 0) closureMesh.instanceMatrix.needsUpdate = true;
 
       renderer.render(scene, camera);
     };
@@ -1075,15 +2020,41 @@ export default function SaigonViewport3D({
       cancelAnimationFrame(animId);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
       window.removeEventListener("resize", onResize);
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
-      renderer.domElement.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      renderer.domElement.removeEventListener("wheel", onWheel);
+      renderer.domElement.removeEventListener("contextmenu", onContextMenu);
       facadeTex.diffuse.dispose();
       facadeTex.emissive.dispose();
+      playerRigRef.current = null;
       controls.dispose();
       renderer.dispose();
     };
-  }, [sceneData, vehiclesRef, signalsRef, secondsOfDayRef, onFpsSample, onSelectPoint]);
+  }, [
+    sceneData,
+    vehiclesRef,
+    signalsRef,
+    pedestriansRef,
+    stallsRef,
+    heatmapRef,
+    closuresRef,
+    weatherRef,
+    secondsOfDayRef,
+    onFpsSample,
+    onPlayerTelemetry,
+    onSelectPoint,
+    onPlaceRoadClosure,
+  ]);
 
-  return <div ref={containerRef} className="h-full w-full cursor-grab active:cursor-grabbing" />;
+  return (
+    <div
+      ref={containerRef}
+      className={`h-full w-full ${
+        closureToolActive ? "cursor-crosshair" : "cursor-grab active:cursor-grabbing"
+      }`}
+    />
+  );
 }

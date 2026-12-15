@@ -4168,6 +4168,7 @@ dependencies = [
  "navicity-geo-pipeline",
  "navicity-schema",
  "navicity-traffic",
+ "navicity-urban",
  "serde",
  "serde_json",
  "tokio",
@@ -4180,6 +4181,14 @@ name = "navicity-traffic"
 version = "0.1.0"
 dependencies = [
  "navicity-core",
+ "navicity-schema",
+ "serde",
+]
+
+[[package]]
+name = "navicity-urban"
+version = "0.1.0"
+dependencies = [
  "navicity-schema",
  "serde",
 ]
