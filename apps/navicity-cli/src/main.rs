@@ -1,9 +1,13 @@
 //! `navicity-cli` — Offline GIS compiler, coordinate verifier & diagnostics CLI.
 
+use std::path::PathBuf;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use navicity_core::{GeoCoord, ThreadPoolPlan};
-use navicity_geo_pipeline::{geo_to_world, wgs84_to_utm48n};
+use navicity_geo_pipeline::{
+    GeoBBox, compile_osm_pbf, compile_overpass_json, geo_to_world, wgs84_to_utm48n,
+};
 
 #[derive(Parser)]
 #[command(
@@ -18,7 +22,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Display host hardware profile & NaviCity Wave 1 platform configuration.
+    /// Display host hardware profile & NaviCity platform configuration.
     Info,
     /// Project a WGS84 (lat, lon) point in Ho Chi Minh City to UTM 48N & NaviCity WorldPos.
     Project {
@@ -29,6 +33,61 @@ enum Commands {
         #[arg(long, default_value_t = 3.5)]
         elev: f64,
     },
+    /// Compile an OpenStreetMap Overpass JSON extract into `.ncgraph` + `256m` `.ncchunk` files.
+    CompileOsm {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "OpenStreetMap TP.HCM")]
+        label: String,
+    },
+    /// Compile a Geofabrik `.osm.pbf` binary extract for a named Saigon area (`v1a` or `v1b`).
+    CompilePbf {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "v1a")]
+        area: String,
+    },
+}
+
+fn print_report(label: &str, r: &navicity_geo_pipeline::CompilationReport, out: &std::path::Path) {
+    println!("=== NaviCity OSM Compilation Report ({label}) ===");
+    println!(
+        "Raw OSM Elements  : {} nodes, {} ways",
+        r.raw_osm_nodes, r.raw_osm_ways
+    );
+    println!(
+        "SaigonGraph CSR   : {} nodes ({} intersections, {} signals), {} directed edges",
+        r.graph_nodes, r.intersections, r.traffic_signals, r.directed_graph_edges
+    );
+    println!(
+        "Roads & Alleys    : {} ways [C0={}, C1={}, C2_CarAlley={}, C3_BikeAlley={}, C4_Micro={}] ({} Hẻm thông!)",
+        r.road_polylines,
+        r.c0_arterial_segments,
+        r.c1_street_segments,
+        r.c2_car_alley_segments,
+        r.c3_bike_alley_segments,
+        r.c4_micro_alley_segments,
+        r.through_alley_segments
+    );
+    println!(
+        "Real Buildings    : {} polygons ({} with explicit OSM height/levels)",
+        r.buildings_extracted, r.buildings_with_explicit_height
+    );
+    println!(
+        "Nature & Water    : {} parks, {} tropical trees, {} waterways",
+        r.park_polygons, r.tropical_trees, r.water_polygons
+    );
+    println!(
+        "Binary Artifacts  : saigon.ncgraph ({:.1} KB) + {} .ncchunk files ({:.1} KB total)",
+        r.ncgraph_bytes as f64 / 1024.0,
+        r.compiled_chunks,
+        r.total_ncchunk_bytes as f64 / 1024.0
+    );
+    println!("Output Directory  : {}", out.display());
 }
 
 fn main() -> Result<()> {
@@ -63,6 +122,26 @@ fn main() -> Result<()> {
                 world.x, world.y, world.z
             );
             println!("ChunkCoord: ({}, {}) [256m x 256m]", chunk.cx, chunk.cz);
+        }
+        Commands::CompileOsm { input, out, label } => {
+            println!("Compiling OpenStreetMap dataset: {}", input.display());
+            let r = compile_overpass_json(&input, &out, &label)?;
+            print_report(&label, &r, &out);
+        }
+        Commands::CompilePbf { input, out, area } => {
+            let (bbox, label) = match area.as_str() {
+                "v1b" => (
+                    GeoBBox::V1B_CENTRAL_CORE,
+                    "OpenStreetMap V1b (Quận 1 + Quận 3 + Bình Thạnh ~28 km²)",
+                ),
+                _ => (
+                    GeoBBox::V1A_BEN_NGHE,
+                    "OpenStreetMap V1a (Bến Nghé - Bến Thành - Cầu Ba Son)",
+                ),
+            };
+            println!("Compiling Geofabrik PBF ({area}): {}", input.display());
+            let r = compile_osm_pbf(&input, bbox, &out, label)?;
+            print_report(label, &r, &out);
         }
     }
 

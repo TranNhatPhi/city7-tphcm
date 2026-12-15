@@ -6,3 +6,7 @@ license.workspace = true
 
 [dependencies]
 navicity-core = { workspace = true }
+navicity-schema = { workspace = true }
+osmpbf = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

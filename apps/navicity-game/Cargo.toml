@@ -4,7 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Opt-in WebGPU backend for browsers (`trunk serve --features webgpu`);
+# default uses Bevy 0.20 WebGL2 for maximum browser compatibility.
+webgpu = ["bevy/webgpu"]
+
 [dependencies]
 bevy = { workspace = true }
 navicity-core = { workspace = true }
+navicity-schema = { workspace = true }
 navicity-world = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", default-features = false, features = ["wasm_js"] }

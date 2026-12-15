@@ -1,19 +1,25 @@
-//! `navicity-game` — NaviCity 3D Open-World Runtime (Bevy 0.20).
+//! `navicity-game` — NaviCity 3D Open-World Runtime (Bevy 0.20, Native + WebAssembly).
 //!
 //! Wave 1 Foundation:
-//! - Automatic 36-thread `TaskPoolOptions` partitioning (`Workstation128G` / `Consumer16G`)
+//! - Automatic 36-thread `TaskPoolOptions` partitioning on Native (`Workstation128G` / `Consumer16G`)
+//!   and seamless single-thread WebGL2/WebGPU execution on `wasm32-unknown-unknown`
 //! - Ben Thanh Market origin (`SAIGON_DATUM_UTM48N`) 1:1 metric 3D reference scene
 //! - Smooth 3D Observer Camera (WASD + Q/E + Shift boost + Right-Mouse look)
 //! - Live Telemetry HUD (FPS, SimClock, WorldPos, ChunkCoord, Hardware Profile)
 
+use std::{fs, path::Path};
+
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::app::{TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy};
 use bevy::{
-    app::{TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy},
+    asset::AssetMetaCheck,
     diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin},
     input::mouse::AccumulatedMouseMotion,
     prelude::*,
     window::WindowResolution,
 };
 use navicity_core::{SimClock, ThreadPoolPlan, WorldPos, coords::CHUNK_SIZE_M};
+use navicity_schema::decode_chunk;
 use navicity_world::FloatingOrigin;
 
 #[derive(Resource)]
@@ -35,6 +41,7 @@ struct ObserverCamera {
 #[derive(Component)]
 struct TelemetryText;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn build_task_pool_options(plan: &ThreadPoolPlan) -> TaskPoolOptions {
     TaskPoolOptions {
         min_total_threads: 4,
@@ -65,26 +72,38 @@ fn build_task_pool_options(plan: &ThreadPoolPlan) -> TaskPoolOptions {
 
 fn main() {
     let plan = ThreadPoolPlan::detect();
-    let task_pool_options = build_task_pool_options(&plan);
+
+    let default_plugins = DefaultPlugins
+        .set(AssetPlugin {
+            meta_check: AssetMetaCheck::Never,
+            ..default()
+        })
+        .set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "NaviCity — TP.HCM 3D Open-World & Digital Twin (Wave 1)".into(),
+                resolution: WindowResolution::new(1600, 900),
+                #[cfg(target_arch = "wasm32")]
+                canvas: Some("#navicity-canvas".into()),
+                #[cfg(target_arch = "wasm32")]
+                fit_canvas_to_parent: true,
+                #[cfg(target_arch = "wasm32")]
+                prevent_default_event_handling: true,
+                ..default()
+            }),
+            ..default()
+        });
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let default_plugins = default_plugins.set(TaskPoolPlugin {
+        task_pool_options: build_task_pool_options(&plan),
+    });
 
     App::new()
         .insert_resource(HardwarePlanRes(plan))
         .insert_resource(SimClockRes(SimClock::default()))
         .insert_resource(FloatingOriginRes(FloatingOrigin::default()))
         .insert_resource(ClearColor(Color::srgb(0.55, 0.76, 0.94))) // Tropical Saigon morning sky
-        .add_plugins((
-            DefaultPlugins
-                .set(TaskPoolPlugin { task_pool_options })
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: "NaviCity — TP.HCM 3D Open-World & Digital Twin (Wave 1)".into(),
-                        resolution: WindowResolution::new(1600, 900),
-                        ..default()
-                    }),
-                    ..default()
-                }),
-            FrameTimeDiagnosticsPlugin::default(),
-        ))
+        .add_plugins((default_plugins, FrameTimeDiagnosticsPlugin::default()))
         .add_systems(Startup, (setup_saigon_datum_scene, setup_telemetry_hud))
         .add_systems(FixedUpdate, tick_sim_clock)
         .add_systems(Update, (update_observer_camera, update_telemetry_hud))
@@ -96,47 +115,98 @@ fn setup_saigon_datum_scene(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    // 1. Chunk (0, 0) reference ground plane (256m x 256m) centered around Ben Thanh datum
-    let chunk_size = CHUNK_SIZE_M as f32;
+    // 1. Large District 1 Saigon base ground plane (4km x 4km) anchored at Ben Thanh (0, 0)
     commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(chunk_size, chunk_size))),
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(4096.0, 4096.0))),
         MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.24, 0.25, 0.27), // Asphalt base
-            perceptual_roughness: 0.85,
+            base_color: Color::srgb(0.16, 0.19, 0.23),
+            perceptual_roughness: 0.9,
             ..default()
         })),
         Transform::from_xyz(0.0, 0.0, 0.0),
     ));
 
-    // 2. Ben Thanh Datum Landmark Marker at (0, 0, 0) (1:1 scale placeholder massing)
-    commands.spawn((
-        Mesh3d(meshes.add(Cuboid::new(28.0, 14.0, 28.0))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.88, 0.78, 0.56), // Warm Saigon ochre facade
+    // 2. Load real compiled `.ncchunk` (`rkyv + LZ4`) District 1 buildings if compiled in Phase 2!
+    let chunks_dir = Path::new("data/compiled/v1a/chunks");
+    let mut loaded_buildings = 0usize;
+    if let Ok(entries) = fs::read_dir(chunks_dir) {
+        let unit_box = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+        let mat_shophouse = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.84, 0.80, 0.72),
+            perceptual_roughness: 0.8,
+            ..default()
+        });
+        let mat_alley = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.76, 0.81, 0.78),
+            perceptual_roughness: 0.84,
+            ..default()
+        });
+        let mat_tower = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.42, 0.67, 0.82),
+            metallic: 0.35,
+            perceptual_roughness: 0.3,
+            ..default()
+        });
+        let mat_civic = materials.add(StandardMaterial {
+            base_color: Color::srgb(0.90, 0.78, 0.54),
             perceptual_roughness: 0.75,
             ..default()
-        })),
-        Transform::from_xyz(0.0, 7.0, 0.0),
-    ));
+        });
 
-    // 3. Sample Saigon Shophouse ("Nhà ống") row along East axis (+X) — 4.2m frontage each
-    let shophouse_mesh = meshes.add(Cuboid::new(4.0, 13.5, 16.0));
-    let palette = [
-        Color::srgb(0.84, 0.81, 0.73),
-        Color::srgb(0.75, 0.82, 0.78),
-        Color::srgb(0.86, 0.75, 0.68),
-        Color::srgb(0.78, 0.79, 0.83),
-    ];
-    for i in 0..10 {
-        let color = palette[i % palette.len()];
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("ncchunk") {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&path)
+                && let Ok(chunk) = decode_chunk(&bytes)
+            {
+                let ox = chunk.cx as f32 * CHUNK_SIZE_M as f32;
+                let oz = chunk.cz as f32 * CHUNK_SIZE_M as f32;
+                for b in &chunk.buildings {
+                    if b.footprint_xz.len() < 3 {
+                        continue;
+                    }
+                    let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+                    let (mut min_z, mut max_z) = (f32::MAX, f32::MIN);
+                    for &[lx, lz] in &b.footprint_xz {
+                        min_x = min_x.min(lx);
+                        max_x = max_x.max(lx);
+                        min_z = min_z.min(lz);
+                        max_z = max_z.max(lz);
+                    }
+                    let w = (max_x - min_x).clamp(2.5, 180.0);
+                    let d = (max_z - min_z).clamp(2.5, 180.0);
+                    let cx = ox + (min_x + max_x) * 0.5;
+                    let cz = oz + (min_z + max_z) * 0.5;
+                    let mat = match b.archetype {
+                        4 => mat_tower.clone(),
+                        1 => mat_alley.clone(),
+                        5 | 6 => mat_civic.clone(),
+                        _ => mat_shophouse.clone(),
+                    };
+                    commands.spawn((
+                        Mesh3d(unit_box.clone()),
+                        MeshMaterial3d(mat),
+                        Transform::from_xyz(cx, b.height_m * 0.5, cz)
+                            .with_scale(Vec3::new(w, b.height_m, d)),
+                    ));
+                    loaded_buildings += 1;
+                }
+            }
+        }
+    }
+
+    if loaded_buildings == 0 {
+        // Fallback datum landmark when Phase 2 data has not been compiled yet
         commands.spawn((
-            Mesh3d(shophouse_mesh.clone()),
+            Mesh3d(meshes.add(Cuboid::new(28.0, 14.0, 28.0))),
             MeshMaterial3d(materials.add(StandardMaterial {
-                base_color: color,
-                perceptual_roughness: 0.8,
+                base_color: Color::srgb(0.88, 0.78, 0.56),
+                perceptual_roughness: 0.75,
                 ..default()
             })),
-            Transform::from_xyz(35.0 + i as f32 * 4.3, 6.75, -24.0),
+            Transform::from_xyz(0.0, 7.0, 0.0),
         ));
     }
 

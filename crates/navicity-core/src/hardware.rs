@@ -14,6 +14,8 @@ pub enum HardwareProfile {
     Workstation128G,
     /// Bounded LRU streaming profile for mainstream 16 GB RAM distribution.
     Consumer16G,
+    /// Browser WebAssembly (`wasm32`) profile (2-4 GB sandboxed address space, WebGL2/WebGPU).
+    WebWasm,
 }
 
 /// Deterministic Bevy `TaskPoolOptions` sizing plan.
@@ -32,10 +34,26 @@ pub struct ThreadPoolPlan {
 impl ThreadPoolPlan {
     /// Detects current host parallelism and returns the recommended thread & memory budget.
     pub fn detect() -> Self {
-        let logical_cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        Self::for_logical_cpus(logical_cpus)
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                profile: HardwareProfile::WebWasm,
+                logical_cpus: 1,
+                io_threads: 1,
+                async_compute_threads: 1,
+                compute_threads: 1,
+                active_physics_radius_m: 60,
+                max_resident_chunks_in_ram: 64, // 8x8 bounded browser viewport cache
+                target_macro_citizens: 100_000,
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let logical_cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            Self::for_logical_cpus(logical_cpus)
+        }
     }
 
     /// Computes the optimal thread partition for a given logical CPU count.

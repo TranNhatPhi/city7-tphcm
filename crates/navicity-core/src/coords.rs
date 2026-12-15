@@ -19,8 +19,8 @@ pub const SAIGON_DATUM_LAT_DEG: f64 = 10.772_500;
 pub const SAIGON_DATUM_LON_DEG: f64 = 106.698_000;
 
 /// Exact UTM Zone 48N Easting/Northing (meters) for `SAIGON_DATUM` (WGS84 ellipsoid).
-pub const SAIGON_DATUM_UTM48N_EASTING: f64 = 685_682.00;
-pub const SAIGON_DATUM_UTM48N_NORTHING: f64 = 1_191_354.00;
+pub const SAIGON_DATUM_UTM48N_EASTING: f64 = 685_662.28;
+pub const SAIGON_DATUM_UTM48N_NORTHING: f64 = 1_191_339.16;
 
 /// WGS84 geographic coordinates (`EPSG:4326`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]

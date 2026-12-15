@@ -1,0 +1,718 @@
+//! `navicity-server` — Rust Headless Urban Simulation Bridge (Phase 3/4/8 + V1a/V1b).
+//!
+//! Pre-loads compiled real OpenStreetMap Ho Chi Minh City datasets (`v1a` and `v1b`) into RAM
+//! on the 128 GB Workstation, runs live graph-routed `SaigonTrafficSim` (1,500+ motorbikes/cars
+//! with real OSM Red/Yellow/Green traffic signals & alley spillover), and streams live snapshots
+//! at 20 Hz to the Next.js + Three.js Web Digital Twin (`apps/navicity-web`).
+
+use std::{
+    collections::HashMap,
+    fs,
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    extract::{
+        Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+};
+use navicity_core::{
+    GeoCoord, SaigonBuildingArchetype, SimClock, ThreadPoolPlan, WorldPos,
+    coords::{SAIGON_DATUM_LAT_DEG, SAIGON_DATUM_LON_DEG},
+};
+use navicity_geo_pipeline::{
+    CompilationReport, CompiledBuildingFootprint, CompiledCityExport, CompiledParkPolygon,
+    CompiledRoadPolyline, CompiledTrafficSignal, CompiledTreePoint, CompiledWaterPolygon,
+    geo_to_world, wgs84_to_utm48n,
+};
+use navicity_schema::decode_graph;
+use navicity_traffic::{SaigonTrafficSim, SignalSnapshot, TrafficMetrics, VehicleSnapshot};
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+use tower_http::cors::{Any, CorsLayer};
+
+struct LoadedArea {
+    scene: Arc<SaigonWebScene>,
+    sim: RwLock<SaigonTrafficSim>,
+}
+
+#[derive(Clone)]
+struct AppState {
+    plan: ThreadPoolPlan,
+    clock: Arc<RwLock<SimClock>>,
+    active_area: Arc<RwLock<String>>,
+    areas: Arc<HashMap<String, LoadedArea>>,
+    telemetry_tx: broadcast::Sender<TelemetryFrame>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct LandmarkDto {
+    id: String,
+    name: String,
+    district: String,
+    area_scope: &'static str, // "v1a" or "v1b"
+    lat: f64,
+    lon: f64,
+    x: f64,
+    y: f64,
+    z: f64,
+    width_m: f32,
+    depth_m: f32,
+    height_m: f32,
+    archetype: SaigonBuildingArchetype,
+    color_hex: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct SaigonWebScene {
+    area: String,
+    source: String,
+    is_real_osm: bool,
+    available_areas: Vec<String>,
+    datum_lat: f64,
+    datum_lon: f64,
+    chunk_size_m: f64,
+    report: CompilationReport,
+    landmarks: Vec<LandmarkDto>,
+    roads: Vec<CompiledRoadPolyline>,
+    buildings: Vec<CompiledBuildingFootprint>,
+    waterways: Vec<CompiledWaterPolygon>,
+    parks: Vec<CompiledParkPolygon>,
+    trees: Vec<CompiledTreePoint>,
+    traffic_signals: Vec<CompiledTrafficSignal>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct TelemetryFrame {
+    active_area: String,
+    tick: u64,
+    hhmmss: String,
+    seconds_of_day: f64,
+    day_index: u32,
+    time_scale: f32,
+    active_agents: usize,
+    metrics: TrafficMetrics,
+    vehicles: Vec<VehicleSnapshot>,
+    signals: Vec<SignalSnapshot>,
+}
+
+#[derive(Deserialize)]
+struct SceneQuery {
+    #[serde(default = "default_area")]
+    area: String,
+}
+
+fn default_area() -> String {
+    "v1a".to_string()
+}
+
+#[derive(Deserialize)]
+struct ProjectQuery {
+    lat: f64,
+    lon: f64,
+    #[serde(default = "default_elev")]
+    elev: f64,
+}
+
+fn default_elev() -> f64 {
+    3.5
+}
+
+#[derive(Serialize)]
+struct ProjectResponse {
+    lat: f64,
+    lon: f64,
+    utm_easting: f64,
+    utm_northing: f64,
+    world: WorldPos,
+    chunk_cx: i32,
+    chunk_cz: i32,
+}
+
+#[derive(Deserialize)]
+struct TimeScaleRequest {
+    time_scale: f32,
+}
+
+#[derive(Deserialize)]
+struct SetTimeOfDayRequest {
+    hours: f64,
+}
+
+#[derive(Deserialize)]
+struct SetAreaRequest {
+    area: String,
+}
+
+#[derive(Deserialize)]
+struct SetRushHourRequest {
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+struct InfoResponse {
+    engine: &'static str,
+    version: &'static str,
+    datum_name: &'static str,
+    datum_lat: f64,
+    datum_lon: f64,
+    available_areas: Vec<String>,
+    hardware: ThreadPoolPlan,
+}
+
+fn build_hero_landmarks() -> Vec<LandmarkDto> {
+    let raw_landmarks = [
+        (
+            "ben-thanh",
+            "Chợ Bến Thành (Datum 0,0)",
+            "Quận 1",
+            "v1a",
+            10.77250,
+            106.69800,
+            78.0,
+            64.0,
+            16.0,
+            SaigonBuildingArchetype::MarketAndCivic,
+            "#e8c987",
+        ),
+        (
+            "bitexco",
+            "Bitexco Financial Tower",
+            "Quận 1",
+            "v1a",
+            10.77170,
+            106.70440,
+            46.0,
+            46.0,
+            262.0,
+            SaigonBuildingArchetype::ModernTower,
+            "#67b7dc",
+        ),
+        (
+            "opera-house",
+            "Nhà hát Thành phố",
+            "Quận 1",
+            "v1a",
+            10.77690,
+            106.70320,
+            48.0,
+            34.0,
+            24.0,
+            SaigonBuildingArchetype::ColonialVilla,
+            "#efe1c6",
+        ),
+        (
+            "notre-dame",
+            "Nhà thờ Đức Bà Sài Gòn",
+            "Quận 1",
+            "v1a",
+            10.77980,
+            106.69900,
+            35.0,
+            91.0,
+            58.0,
+            SaigonBuildingArchetype::HeroLandmark,
+            "#c96c50",
+        ),
+        (
+            "independence-palace",
+            "Dinh Độc Lập",
+            "Quận 1",
+            "v1a",
+            10.77700,
+            106.69530,
+            82.0,
+            44.0,
+            26.0,
+            SaigonBuildingArchetype::MarketAndCivic,
+            "#ece6d8",
+        ),
+        (
+            "ba-son-bridge",
+            "Trụ Tháp Cầu Ba Son",
+            "Q.1 — Thủ Thiêm",
+            "v1a",
+            10.78120,
+            106.70980,
+            26.0,
+            26.0,
+            113.0,
+            SaigonBuildingArchetype::HeroLandmark,
+            "#e2e8f0",
+        ),
+        (
+            "turtle-lake",
+            "Hồ Con Rùa",
+            "Quận 3",
+            "v1b",
+            10.78270,
+            106.69580,
+            44.0,
+            44.0,
+            14.0,
+            SaigonBuildingArchetype::MarketAndCivic,
+            "#38bdf8",
+        ),
+        (
+            "saigon-zoo",
+            "Thảo Cầm Viên Sài Gòn",
+            "Quận 1",
+            "v1b",
+            10.78750,
+            106.70520,
+            90.0,
+            90.0,
+            14.0,
+            SaigonBuildingArchetype::MarketAndCivic,
+            "#22c55e",
+        ),
+        (
+            "nhieu-loc",
+            "Kênh Nhiêu Lộc – Thị Nghè",
+            "Q.1 — Q.3 — Bình Thạnh",
+            "v1b",
+            10.79080,
+            106.69150,
+            48.0,
+            48.0,
+            10.0,
+            SaigonBuildingArchetype::MarketAndCivic,
+            "#0ea5e9",
+        ),
+        (
+            "hang-xanh",
+            "Ngã tư Hàng Xanh",
+            "Bình Thạnh",
+            "v1b",
+            10.80120,
+            106.71150,
+            60.0,
+            60.0,
+            16.0,
+            SaigonBuildingArchetype::HeroLandmark,
+            "#f59e0b",
+        ),
+        (
+            "saigon-bridge",
+            "Cầu Sài Gòn",
+            "Bình Thạnh — Thủ Đức",
+            "v1b",
+            10.79880,
+            106.72620,
+            34.0,
+            140.0,
+            22.0,
+            SaigonBuildingArchetype::HeroLandmark,
+            "#cbd5e1",
+        ),
+        (
+            "landmark-81",
+            "Landmark 81 (Tân Cảng)",
+            "Bình Thạnh",
+            "v1a",
+            10.79490,
+            106.72190,
+            56.0,
+            56.0,
+            461.2,
+            SaigonBuildingArchetype::ModernTower,
+            "#8cd3f5",
+        ),
+        (
+            "thanh-da",
+            "Bán đảo Thanh Đa",
+            "Bình Thạnh",
+            "v1b",
+            10.81480,
+            106.72150,
+            80.0,
+            80.0,
+            18.0,
+            SaigonBuildingArchetype::OldApartmentBlock,
+            "#cbd5e1",
+        ),
+    ];
+
+    raw_landmarks
+        .into_iter()
+        .map(
+            |(id, name, district, area_scope, lat, lon, w, d, h, archetype, color)| {
+                let p = geo_to_world(GeoCoord::new(lat, lon), 0.0).unwrap_or_default();
+                LandmarkDto {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    district: district.to_string(),
+                    area_scope,
+                    lat,
+                    lon,
+                    x: p.x,
+                    y: p.y,
+                    z: p.z,
+                    width_m: w,
+                    depth_m: d,
+                    height_m: h,
+                    archetype,
+                    color_hex: color.to_string(),
+                }
+            },
+        )
+        .collect()
+}
+
+fn load_compiled_area(
+    area_key: &str,
+    dir: &Path,
+    target_vehicles: usize,
+    all_landmarks: &[LandmarkDto],
+    available_areas: &[String],
+) -> Option<LoadedArea> {
+    let export_path = dir.join("city_export.json");
+    let graph_path = dir.join("saigon.ncgraph");
+
+    let export_bytes = fs::read(&export_path).ok()?;
+    let export: CompiledCityExport = serde_json::from_slice(&export_bytes).ok()?;
+    let graph_bytes = fs::read(&graph_path).ok()?;
+    let compiled_graph = decode_graph(&graph_bytes).ok()?;
+
+    println!(
+        "Loaded area [{area_key}]: {} buildings, {} roads/alleys ({} Hẻm thông), {} parks, {} trees, {} signals -> spawning {} graph vehicles",
+        export.buildings.len(),
+        export.roads.len(),
+        export.report.through_alley_segments,
+        export.parks.len(),
+        export.trees.len(),
+        export.traffic_signals.len(),
+        target_vehicles
+    );
+
+    let landmarks: Vec<LandmarkDto> = all_landmarks
+        .iter()
+        .filter(|lm| area_key == "v1b" || lm.area_scope == "v1a")
+        .cloned()
+        .collect();
+
+    let scene = Arc::new(SaigonWebScene {
+        area: area_key.to_string(),
+        source: export.source,
+        is_real_osm: true,
+        available_areas: available_areas.to_vec(),
+        datum_lat: export.datum_lat,
+        datum_lon: export.datum_lon,
+        chunk_size_m: export.chunk_size_m,
+        report: export.report,
+        landmarks,
+        roads: export.roads,
+        buildings: export.buildings,
+        waterways: export.waterways,
+        parks: export.parks,
+        trees: export.trees,
+        traffic_signals: export.traffic_signals,
+    });
+
+    let sim = SaigonTrafficSim::new(compiled_graph, target_vehicles, 0x5A16_2026);
+    Some(LoadedArea {
+        scene,
+        sim: RwLock::new(sim),
+    })
+}
+
+async fn api_info(State(state): State<AppState>) -> Json<InfoResponse> {
+    let mut keys: Vec<String> = state.areas.keys().cloned().collect();
+    keys.sort();
+    Json(InfoResponse {
+        engine: "NaviCity Rust Headless Platform (Phase 3/4/8)",
+        version: env!("CARGO_PKG_VERSION"),
+        datum_name: "Chợ Bến Thành (UTM Zone 48N)",
+        datum_lat: SAIGON_DATUM_LAT_DEG,
+        datum_lon: SAIGON_DATUM_LON_DEG,
+        available_areas: keys,
+        hardware: state.plan,
+    })
+}
+
+async fn api_scene_v1a(State(state): State<AppState>) -> impl IntoResponse {
+    serve_area(&state, "v1a")
+}
+
+async fn api_scene_query(
+    State(state): State<AppState>,
+    Query(q): Query<SceneQuery>,
+) -> impl IntoResponse {
+    serve_area(&state, &q.area)
+}
+
+fn serve_area(state: &AppState, area: &str) -> (StatusCode, Json<serde_json::Value>) {
+    if let Some(loaded) = state.areas.get(area).or_else(|| state.areas.get("v1a")) {
+        (
+            StatusCode::OK,
+            Json(serde_json::to_value(&*loaded.scene).unwrap_or_default()),
+        )
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Area '{area}' not compiled yet") })),
+        )
+    }
+}
+
+async fn api_project(Query(q): Query<ProjectQuery>) -> impl IntoResponse {
+    let geo = GeoCoord::new(q.lat, q.lon);
+    match (wgs84_to_utm48n(geo), geo_to_world(geo, q.elev)) {
+        (Ok((utm_easting, utm_northing)), Ok(world)) => {
+            let chunk = world.chunk_coord();
+            (
+                StatusCode::OK,
+                Json(
+                    serde_json::to_value(ProjectResponse {
+                        lat: q.lat,
+                        lon: q.lon,
+                        utm_easting,
+                        utm_northing,
+                        world,
+                        chunk_cx: chunk.cx,
+                        chunk_cz: chunk.cz,
+                    })
+                    .unwrap_or_default(),
+                ),
+            )
+        }
+        (Err(err), _) | (_, Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+async fn api_set_timescale(
+    State(state): State<AppState>,
+    Json(req): Json<TimeScaleRequest>,
+) -> impl IntoResponse {
+    if let Ok(mut clock) = state.clock.write() {
+        clock.time_scale = req.time_scale.clamp(0.0, 3600.0);
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "time_scale": clock.time_scale })),
+        );
+    }
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": "clock lock poisoned" })),
+    )
+}
+
+async fn api_set_time_of_day(
+    State(state): State<AppState>,
+    Json(req): Json<SetTimeOfDayRequest>,
+) -> impl IntoResponse {
+    if let Ok(mut clock) = state.clock.write() {
+        let clamped = req.hours.rem_euclid(24.0);
+        clock.day_units = (clamped * 3600.0 * 60_000.0).round() as u64;
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "hhmmss": clock.format_hhmmss() })),
+        );
+    }
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": "clock lock poisoned" })),
+    )
+}
+
+async fn api_set_area(
+    State(state): State<AppState>,
+    Json(req): Json<SetAreaRequest>,
+) -> impl IntoResponse {
+    if !state.areas.contains_key(&req.area) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Area '{}' not loaded", req.area) })),
+        );
+    }
+    if let Ok(mut active) = state.active_area.write() {
+        *active = req.area.clone();
+        return (StatusCode::OK, Json(serde_json::json!({ "area": req.area })));
+    }
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": "area lock poisoned" })),
+    )
+}
+
+async fn api_set_rush_hour(
+    State(state): State<AppState>,
+    Json(req): Json<SetRushHourRequest>,
+) -> impl IntoResponse {
+    for loaded in state.areas.values() {
+        if let Ok(mut sim) = loaded.sim.write() {
+            sim.rush_hour_mode = req.enabled;
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "rush_hour": req.enabled })),
+    )
+}
+
+async fn ws_telemetry(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, state))
+}
+
+async fn handle_ws(mut socket: WebSocket, state: AppState) {
+    let mut rx = state.telemetry_tx.subscribe();
+    while let Ok(frame) = rx.recv().await {
+        if let Ok(payload) = serde_json::to_string(&frame)
+            && socket.send(Message::Text(payload.into())).await.is_err()
+        {
+            break;
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+
+    let plan = ThreadPoolPlan::detect();
+    let all_landmarks = build_hero_landmarks();
+
+    // Detect which compiled Saigon datasets are available in data/compiled/
+    let mut available_areas = Vec::new();
+    if Path::new("data/compiled/v1a/city_export.json").exists() {
+        available_areas.push("v1a".to_string());
+    }
+    if Path::new("data/compiled/v1b/city_export.json").exists() {
+        available_areas.push("v1b".to_string());
+    }
+
+    let mut areas_map = HashMap::new();
+    if let Some(v1a) = load_compiled_area(
+        "v1a",
+        Path::new("data/compiled/v1a"),
+        1_500,
+        &all_landmarks,
+        &available_areas,
+    ) {
+        areas_map.insert("v1a".to_string(), v1a);
+    }
+    if let Some(v1b) = load_compiled_area(
+        "v1b",
+        Path::new("data/compiled/v1b"),
+        2_000,
+        &all_landmarks,
+        &available_areas,
+    ) {
+        areas_map.insert("v1b".to_string(), v1b);
+    }
+
+    let areas = Arc::new(areas_map);
+    let active_area = Arc::new(RwLock::new("v1a".to_string()));
+    let clock = Arc::new(RwLock::new(SimClock::default()));
+    let (telemetry_tx, _) = broadcast::channel::<TelemetryFrame>(32);
+
+    // Background 60 Hz deterministic SaigonGraph Traffic & Signal loop -> 20 Hz WebSocket stream
+    let sim_clock = Arc::clone(&clock);
+    let sim_areas = Arc::clone(&areas);
+    let sim_active = Arc::clone(&active_area);
+    let sim_tx = telemetry_tx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            interval.tick().await;
+            let (tick, hhmmss, seconds_of_day, day_index, time_scale) = {
+                if let Ok(mut c) = sim_clock.write() {
+                    for _ in 0..3 {
+                        c.advance_fixed_tick();
+                    }
+                    (
+                        c.tick,
+                        c.format_hhmmss(),
+                        c.seconds_of_day(),
+                        c.day_index,
+                        c.time_scale,
+                    )
+                } else {
+                    continue;
+                }
+            };
+
+            let area_key = sim_active
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "v1a".to_string());
+
+            let Some(loaded) = sim_areas.get(&area_key).or_else(|| sim_areas.get("v1a")) else {
+                continue;
+            };
+
+            let sim_dt = (0.05 * time_scale.min(6.0)).max(0.0);
+            let (vehicles, signals, metrics) = {
+                if let Ok(mut sim) = loaded.sim.write() {
+                    if sim_dt > 0.0 {
+                        sim.step(sim_dt, seconds_of_day);
+                    }
+                    sim.snapshot(seconds_of_day)
+                } else {
+                    continue;
+                }
+            };
+
+            let frame = TelemetryFrame {
+                active_area: area_key,
+                tick,
+                hhmmss,
+                seconds_of_day,
+                day_index,
+                time_scale,
+                active_agents: vehicles.len(),
+                metrics,
+                vehicles,
+                signals,
+            };
+            let _ = sim_tx.send(frame);
+        }
+    });
+
+    let state = AppState {
+        plan,
+        clock,
+        active_area,
+        areas,
+        telemetry_tx,
+    };
+
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let app = Router::new()
+        .route("/api/info", get(api_info))
+        .route("/api/scene", get(api_scene_query))
+        .route("/api/scene/v1a", get(api_scene_v1a))
+        .route("/api/project", get(api_project))
+        .route("/api/sim/timescale", post(api_set_timescale))
+        .route("/api/sim/timeofday", post(api_set_time_of_day))
+        .route("/api/sim/area", post(api_set_area))
+        .route("/api/sim/rushhour", post(api_set_rush_hour))
+        .route("/ws/telemetry", get(ws_telemetry))
+        .layer(cors)
+        .with_state(state);
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], 3030));
+    println!(
+        "NaviCity Rust Digital Twin Server listening on http://{} ({:?}, {} CPUs, areas={:?})",
+        addr, plan.profile, plan.logical_cpus, available_areas
+    );
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("bind 127.0.0.1:3030");
+    axum::serve(listener, app).await.expect("serve axum");
+}

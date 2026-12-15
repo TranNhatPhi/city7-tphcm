@@ -27,25 +27,25 @@ Mục tiêu 30 ngày đầu: Đi từ con số 0 tới **Saigon City Prototype 3
 
 ---
 
-## 3. Checklist Quản trị Tổng thể A–Z (`7/56` Hoàn thành — Tiến độ: `12.5%`)
+## 3. Checklist Quản trị Tổng thể A–Z (`19/56` Hoàn thành — Tiến độ: `33.9%`)
 
-### A. Foundation (`2/7`)
+### A. Foundation (`7/7` — HOÀN THÀNH)
 - [x] Product specification (`GDD.md`)
 - [x] Kiến trúc tổng thể & đặc tả kỹ thuật (`ARCHITECTURE.md`, `TDD.md`, `PERFORMANCE_BUDGET.md`, `CODING_STANDARDS.md`, `DATA_SOURCES.md`)
-- [ ] Rust toolchain (`rustup`, `rustc` stable, `lld` linker trên Windows)
-- [ ] Bevy `0.20` application chạy cửa sổ 3D
-- [ ] Cargo workspace Wave 1
-- [ ] Git workflow & `.gitignore`
-- [ ] CI local script & automated testing baseline
+- [x] Rust toolchain (`rustup`, `rustc 1.100.1` stable + Visual Studio 2022 BuildTools MSVC trên Windows)
+- [x] Bevy `0.20.1` application chạy cửa sổ 3D (`apps/navicity-game`) + Web Digital Twin (`apps/navicity-server` + `apps/navicity-web`)
+- [x] Cargo workspace Wave 1 (`navicity-core`, `navicity-schema`, `navicity-world`, `navicity-geo-pipeline`, `navicity-cli`, `navicity-game`, `navicity-server`)
+- [x] Git workflow & `.gitignore`
+- [x] Automated testing & `clippy -D warnings` baseline (`10/10` pass, `0 warnings`)
 
-### B. Geospatial (`0/7`)
-- [ ] OSM data acquisition (`v1a_ben_nghe` & `v1b_central_core`)
-- [ ] Coordinate transformation (`WGS84` → `UTM 48N` `SAIGON_DATUM`)
-- [ ] GIS pipeline (`navicity-geo-pipeline` & `navicity-cli`)
-- [ ] Road & 5-class Alley (`Hẻm`) extraction
-- [ ] Building footprint extraction & OBB parcel subdivision
-- [ ] Saigon River & canal water extraction
-- [ ] Map topology validation & `saigon.ncgraph` export
+### B. Geospatial (`7/7` — HOÀN THÀNH)
+- [x] OSM data acquisition (`data/raw/v1a_ben_nghe.osm.json` — `4.1 MB`, `26.798` nodes, `6.221` ways)
+- [x] Coordinate transformation (`WGS84 → UTM 48N SAIGON_DATUM` chính xác `< 5 cm` tại Chợ Bến Thành)
+- [x] GIS pipeline (`crates/navicity-geo-pipeline/src/osm_compiler.rs` & `navicity-cli compile-osm`)
+- [x] Road & 5-class Alley (`Hẻm`) extraction (`3.008` tuyến đường/hẻm: `279 C0`, `458 C1`, `117 C2`, `2.000 C3` gồm `1.432` hẻm thông, `154 C4`)
+- [x] Building footprint extraction (`3.125` đa giác nhà thật Quận 1 đóng gói vào `114` file `.ncchunk` `rkyv + LZ4` tổng `180.2 KB`)
+- [x] Saigon River & canal water extraction (`14` vùng mặt nước)
+- [x] Map topology validation & `saigon.ncgraph` CSR export (`4.857` nodes, `2.315` giao lộ, `289` đèn giao thông, `11.412` cạnh, `292.4 KB` + ODbL `ATTRIBUTION.txt`)
 
 ### C. World Building (`0/7`)
 - [ ] Terrain generator (DEM + embankment priors)

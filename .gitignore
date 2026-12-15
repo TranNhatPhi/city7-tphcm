@@ -3,6 +3,11 @@
 **/*.rs.bk
 *.pdb
 
+# Web Frontend (Next.js + Three.js)
+node_modules/
+.next/
+out/
+
 # Geospatial & compiled binary data (large files managed outside Git)
 /data/raw/*
 !/data/raw/.gitkeep

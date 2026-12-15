@@ -3,9 +3,16 @@
 //! Responsibilities:
 //! 1. High-precision WGS84 (`EPSG:4326`) -> UTM Zone 48N (`EPSG:32648`) projection.
 //! 2. Saigon 5-class street & alley (`Hẻm`) classification from OSM tags.
-//! 3. Parallel `.osm.pbf` ingestion and topology cleaning (Wave 1 -> Week 2).
+//! 3. Real OpenStreetMap -> CSR `.ncgraph` + `256m` `.ncchunk` binary compilation.
+
+pub mod osm_compiler;
 
 use navicity_core::{GeoCoord, NavicityError, NavicityResult, RoadClass, WorldPos};
+pub use osm_compiler::{
+    CompilationReport, CompiledBuildingFootprint, CompiledCityExport, CompiledParkPolygon,
+    CompiledRoadPolyline, CompiledTrafficSignal, CompiledTreePoint, CompiledWaterPolygon, GeoBBox,
+    compile_osm_pbf, compile_overpass_json,
+};
 
 /// WGS84 ellipsoid semi-major axis (meters).
 const WGS84_A: f64 = 6_378_137.0;
@@ -139,8 +146,8 @@ mod tests {
     #[test]
     fn ben_thanh_projects_near_origin() {
         let pos = geo_to_world(GeoCoord::ben_thanh_origin(), 4.0).expect("valid datum");
-        assert!(pos.x.abs() < 25.0, "expected Ben Thanh near X=0, got {}", pos.x);
-        assert!(pos.z.abs() < 25.0, "expected Ben Thanh near Z=0, got {}", pos.z);
+        assert!(pos.x.abs() < 0.05, "expected Ben Thanh at X=0, got {}", pos.x);
+        assert!(pos.z.abs() < 0.05, "expected Ben Thanh at Z=0, got {}", pos.z);
     }
 
     #[test]

@@ -6,3 +6,6 @@ jobs = 32
 # Enable fast parallel linking if LLVM lld-link is installed:
 # linker = "lld-link.exe"
 rustflags = ["-C", "target-feature=+avx2,+fma"]
+
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "getrandom_backend=\"wasm_js\""]
